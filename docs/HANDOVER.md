@@ -180,3 +180,11 @@ sudo docker compose ps
 
 Then read `docs/PLAN.md` from the last ruling backwards — the rulings section is the most
 current account of what was decided and why.
+
+### Where the two known gaps are planned
+
+A reconciliation of `docs/FEATURES.md` against the repository (2026-12-09, recorded in
+PLAN §8.51) found all 120 rows done and their code present, but two rows not *usable*:
+`/metrics` is unrouted (OPS-03) and the reranker is a seam, not a capability (RAG-06).
+Both are planned in **`docs/PLAN-METRICS-RERANK.md`** — OPS-16 and RAG-12, with the
+rulings each needs stated before any build.

@@ -4507,3 +4507,64 @@ the WIDG-11 Escape flake did not fire on this sample. GitHub kept **one run for 
 branch**: the code commit `29121ae` and the docs commit `8648cbb` were pushed together, and
 `29121ae` is an ancestor of `8648cbb`, which differs only in Markdown and the recorded
 checklist JSON, so the green run covers both.
+
+
+---
+
+## 8.51 RECONCILIATION (2026-12-09) — docs vs developed, and the two live gaps
+
+Method: parsed all 120 registry rows from `docs/FEATURES.md` (columns
+`ID | Feature | Source | Milestone | Status`), then verified a representative sample
+against an artifact — a file on disk or a `git grep` hit — instead of trusting the
+status cell. Claimed commit shas were checked against git history.
+
+**Result: 120/120 rows `done`; milestones M0 15, M1 14, M2 25, M3 19, M4 7, M5 20,
+M6 20. Working tree clean. 1205 tests collect. 7/7 services up.** Every claimed commit
+sampled exists in history, including the subtle ones — CONV-10's "no tool path exists"
+is asserted structurally by `assert "tools" not in signature.parameters` on the prompt
+builder, not merely written in prose.
+
+**Method note, kept because it is a recurring trap:** a parser that assumes the column
+order `id, title, milestone, status, evidence` misclassifies all 120 rows as non-done,
+because the milestone lands in the status cell. The same class of error is already
+recorded against `| done` vs `| **done` prefix matching. The registry is right; the
+tooling around it is where the mistakes are.
+
+### Two genuine drifts
+
+**1. OPS-03 — `/metrics` is built but unrouted.** The API serves correct Prometheus
+exposition (`api:8000/metrics` → 200, 11,077 bytes). `caddy/Caddyfile` handles
+`/api/*`, `/widget/*`, `/demo/*` and then a catch-all to the dashboard, so the public
+`/metrics` returns the dashboard's 404. `main.py:134` documents the intent — no
+`/api/v1` prefix, deliberately unauthenticated so a future scrape needs only a compose
+block — but the routing half of that intent was never written. There is currently
+nothing for a scraper to reach. Fix is work item OPS-16; the unauthenticated design
+makes the *route* the trust boundary, so the reachability decision is a ruling, not an
+implementation detail.
+
+**2. RAG-06 — status column overstates the capability.** The row text is honest
+("No production reranker wired: none is specified (§8.7)") but the status is `done`,
+and `docs/RETRIEVAL.md` §6 describes reranking as "on by default" while §1's pipeline
+diagram lists it as a live stage. In the running system `reranker=None` at every call
+site (`conversation/service.py:233,281`, `knowledge/router.py:455`,
+`tests/eval/run_eval.py:116`), so the stage is a pass-through and `reranked` is
+permanently false.
+
+The structural consequence, which is why this matters beyond wording:
+`apply_rerank(None, …)` returns `(chunks[:keep], False)` and `pipeline.retrieve` then
+computes `best = max(c.score for c in ranked)` **over the truncated list**. Order comes
+from RRF (bounded near 0.033 for a top-of-both-lists chunk) while the floor reads cosine
+similarity — so the two are reconciled by a 20→5 truncation, not by a relevance
+judgement. A chunk with cosine 0.80 that fusion placed sixth is invisible to the floor.
+With no joint scoring, the KNOW-10 source-priority multiplier is the last stage touching
+the order, which inverts its intended role as a tie-shifter. And because the eval
+harness constructs `reranker=None`, **no measurement exists that would show what
+reranking buys.**
+
+### Plan
+
+Both items are planned, with rulings asked up front, in
+**`docs/PLAN-METRICS-RERANK.md`** (OPS-16 metrics exposure; RAG-12 a wired,
+self-hosted reranker with a mandatory before/after golden-set measurement).
+That file also records the documentation corrections owed, including the RAG-06
+status wording and the RETRIEVAL.md §1/§6 annotations.
