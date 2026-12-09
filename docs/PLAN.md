@@ -4568,3 +4568,40 @@ Both items are planned, with rulings asked up front, in
 self-hosted reranker with a mandatory before/after golden-set measurement).
 That file also records the documentation corrections owed, including the RAG-06
 status wording and the RETRIEVAL.md §1/§6 annotations.
+
+### CLOSED (2026-12-09) — both drifts
+
+Rulings are in `docs/RULINGS-OPS16-RAG12.md` (R1 = A, R2 = A, R3 = A, R4 = off).
+
+**OPS-16 done (`2c8f572`).** `caddy/Caddyfile` gains a `:8081` site that proxies only
+`/metrics` and `/health` to `api:8000`, with an explicit catch-all `respond 404` so it
+is not a blanket proxy; `compose.yaml` publishes `127.0.0.1:8081:8081`. The public `:80`
+site is untouched and ufw is not widened — the loopback publish *is* the access control.
+Live through Caddy on a rebuilt image: public `/metrics` → 404, internal `/metrics` → 200
+(8049 B, parses as v0.0.4), internal `/api/v1/bots` → 404, internal `/health` → 200.
+`tests/test_metrics_exposure.py` (9 tests) asserts the routing contract from the real
+Caddyfile and compose and drives both listeners live. Parser extracted to
+`tests/prometheus_text.py` so the listener test validates wire bytes independently.
+
+**RAG-12 done (`e17a01c`), shipped wired and OFF.** `backend/embed/service.py` serves
+`POST /rerank` (`cross-encoder/ms-marco-MiniLM-L-6-v2`, lazy-loaded, per-model lock,
+sigmoid to [0,1]); `app/retrieval/rerank.py` adds `RemoteReranker` and a `default_reranker`
+factory; the turn loop, the draft preview and the eval harness are wired. R2 holds:
+`RankedChunk.score` is still the dense cosine the floor reads, the cross-encoder's value
+goes in the new `rerank_score`, so ordering changes and confidence does not. R4: the
+factory returns no reranker unless `settings.retrieval.rerank` is true, so the default is
+off everywhere.
+
+**The measurement said no, which is the outcome R4 anticipated.** Golden set, real
+bge-m3, through the live `/rerank`: off recall@5 1.0 / MRR 1.0 / p95 21 ms; on recall@5
+1.0 / MRR 0.9889 / p95 2292 ms (60 s client timeout — the 2 s production timeout
+degrades every call, which also measures "no"). MRR fell and p95 rose ~2271 ms against a
+150 ms budget, so the wiring ships and reranking stays off; `tests/eval/baseline.json`
+was not touched. The delta to carry forward: the fused RRF list is already at MRR 1.0 on
+this golden set, so there is no headroom for a reranker to recover — the case for
+enabling it does not exist on this data.
+
+**Pre-existing, not fixed here:** CI `test` has been red since `913b345` (content-hashed
+widget bundle) on 5 widget asset/serving tests that assert a literal `app.js` URL; the
+failure reproduces identically at clean HEAD `24a760c` and the widget subtree is not in
+this work's scope. Recorded so it is not mistaken for this change.
