@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -19,6 +20,14 @@ import pytest
 WIDGET_DIR = Path(__file__).resolve().parents[1] / "backend" / "api" / "widget"
 DIST = WIDGET_DIR / "dist"
 BUDGET = 10 * 1024
+
+# `913b345` moved the app bundle off a fixed `app.js` onto a content hash
+# (`app.<12 hex>.js`) so a cached shell cannot request a stale name. The shell in
+# `dist/index.html` names the exact bundle it was built with; the tests below read that
+# name rather than guessing, because `dist/` keeps older hashes around (nothing prunes
+# them), so a glob would happily match a stale bundle and pass while the served shell
+# points at a file that is not there.
+APP_BUNDLE_REF = re.compile(r"/widget/(app\.[0-9a-f]+\.js)")
 
 
 def _build() -> None:
@@ -61,8 +70,18 @@ def test_the_recorded_size_matches_the_shipped_bundle(built: Path) -> None:
 
 
 def test_the_iframe_app_is_a_separate_bundle(built: Path) -> None:
-    """§12.2 wants isolated CSS/JS; sharing a bundle would defeat the iframe."""
-    app = (built / "app.js").read_text()
+    """§12.2 wants isolated CSS/JS; sharing a bundle would defeat the iframe.
+
+    The app bundle is content-hashed (`913b345`); this test reads the name the shell
+    actually references and confirms *that* file exists and is the real bundle, rather
+    than looking for a fixed `app.js` that the build no longer writes.
+    """
+    html = (built / "index.html").read_text()
+    match = APP_BUNDLE_REF.search(html)
+    assert match, "the frame document references no hashed app bundle (app.<hash>.js)"
+    app_path = built / match.group(1)
+    assert app_path.is_file(), f"the shell names {match.group(1)} but dist/ has no such file"
+    app = app_path.read_text()
     loader = (built / "loader.js").read_text()
     assert len(app) > 5_000
     assert "preact" not in loader.lower(), "the framework must not reach the host page"
@@ -70,7 +89,11 @@ def test_the_iframe_app_is_a_separate_bundle(built: Path) -> None:
 
 def test_the_frame_document_loads_only_its_own_bundle(built: Path) -> None:
     html = (built / "index.html").read_text()
-    assert "app.js" in html
+    match = APP_BUNDLE_REF.search(html)
+    assert match, "the frame document references no hashed app bundle (app.<hash>.js)"
+    assert (built / match.group(1)).is_file(), (
+        f"the shell references {match.group(1)}, which is not in dist/"
+    )
     # No third-party script, no analytics, no font CDN: the frame runs on a page we
     # do not control, and each of those would be a data flow the tenant did not
     # agree to.

@@ -11,12 +11,18 @@ build artefact, not source.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 DIST = Path(__file__).resolve().parents[1] / "backend" / "api" / "widget" / "dist"
+
+# `913b345` content-hashes the app bundle (`app.<hex>.js`) so a cached shell cannot
+# request a stale name. The shell names the exact bundle it was built with; the served
+# asset must be that file, byte for byte.
+APP_BUNDLE_REF = re.compile(r"/widget/(app\.[0-9a-f]+\.js)")
 
 pytestmark = pytest.mark.skipif(
     not (DIST / "loader.js").is_file(),
@@ -60,22 +66,52 @@ def test_the_loader_is_served_at_the_url_the_snippet_names(widget_client: TestCl
 
 def test_the_frame_document_is_served_as_html(widget_client: TestClient) -> None:
     """Regression: a `Mount("/widget")` declared before this route swallowed it and
-    answered 404, because Starlette matches routes in declaration order."""
+    answered 404, because Starlette matches routes in declaration order.
+
+    The shell must reference a *content-hashed* bundle (`913b345`) whose file exists in
+    `dist/` — not the fixed `app.js` the build no longer writes.
+    """
     response = widget_client.get("/widget/app")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
-    assert "/widget/app.js" in response.text
+    match = APP_BUNDLE_REF.search(response.text)
+    assert match, "the served shell references no hashed app bundle (app.<hash>.js)"
+    assert (DIST / match.group(1)).is_file(), (
+        f"the served shell names {match.group(1)}, which is not on disk"
+    )
 
 
 def test_the_frame_document_is_not_cached_forever(widget_client: TestClient) -> None:
+    """`913b345` changed the shell from a 5-minute `max-age` to `no-cache` (revalidate
+    before use): a cached shell that names the old bundle is exactly the stale-render
+    bug that change fixed. Assert the new policy and the absence of the old one — a
+    deleted cache assertion would let either regression through."""
     response = widget_client.get("/widget/app")
-    assert "max-age=300" in response.headers.get("cache-control", "")
+    cache_control = response.headers.get("cache-control", "")
+    assert "max-age=300" not in cache_control, (
+        f"the shell is cacheable for 300s again ({cache_control!r}); a stale shell "
+        "names a stale bundle"
+    )
+    assert "no-cache" in cache_control, (
+        f"the shell must revalidate before use; got {cache_control!r}"
+    )
 
 
 def test_the_app_bundle_is_served(widget_client: TestClient) -> None:
-    response = widget_client.get("/widget/app.js")
-    assert response.status_code == 200
+    """Serve the bundle the shell names, through the real route, and prove the bytes
+    are the file on disk. A name-only match would pass while a stale bundle ships; the
+    byte comparison is what makes the hash in the HTML and the served asset agree."""
+    shell = widget_client.get("/widget/app")
+    match = APP_BUNDLE_REF.search(shell.text)
+    assert match, "the shell names no hashed app bundle"
+    name = match.group(1)
+    response = widget_client.get(f"/widget/{name}")
+    assert response.status_code == 200, f"/widget/{name} -> {response.status_code}"
+    assert "javascript" in response.headers["content-type"]
     assert len(response.content) > 5_000
+    assert response.content == (DIST / name).read_bytes(), (
+        f"the served {name} differs from dist/{name}: the shell and the asset disagree"
+    )
 
 
 def test_the_demo_page_substitutes_the_bot_id(widget_client: TestClient) -> None:
