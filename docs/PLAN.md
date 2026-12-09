@@ -4605,3 +4605,30 @@ enabling it does not exist on this data.
 widget bundle) on 5 widget asset/serving tests that assert a literal `app.js` URL; the
 failure reproduces identically at clean HEAD `24a760c` and the widget subtree is not in
 this work's scope. Recorded so it is not mistaken for this change.
+
+### WIDG-18 — the drift `913b345` left behind (2026-12-09)
+
+`913b345` shipped two deliberate product changes and updated neither test that asserted
+the old contract, so `test` went red the moment it landed and stayed red through three
+commits. The five failures were `tests/test_widget_assets.py` (2) and
+`tests/test_widget_serving.py` (3), each still reading a fixed `app.js` or `max-age=300`:
+
+* the bundle is now content-hashed — `app.<12 hex>.js` — so a cached shell cannot ask
+  for a stale name (the fixed name was the stale-render bug `913b345` fixed);
+* the shell's `Cache-Control` is `no-cache` (revalidate before use), not `max-age=300`.
+
+The fix is entirely in the tests (`8921f3a`); no product behaviour changed. Three things
+keep the new assertions from being weaker than the ones they replace: they read the
+**exact** bundle name `index.html` references rather than globbing `dist/` (which retains
+stale hashes — nothing prunes them — so a glob could match a leftover and pass while the
+shell points at a missing file); the app-serving test fetches the named bundle **through
+the real route** and compares bytes to the file on disk, so a name-only match cannot pass
+while a stale bundle ships; and the cache test asserts both halves — `no-cache` present,
+`max-age=300` absent — rather than deleting the old assertion.
+
+Mutation-verified, both red: renaming the referenced bundle fails the four tests that
+resolve it; restoring `max-age=300` in `main.py` fails the cache test. Build facts
+checked: `build.mjs` **renames** `app.js` → the hashed name, so no plain `app.js` lingers
+(the old tests were failing, not passing off a leftover), and `dist/` is gitignored, so
+CI builds fresh and carries no stale-bundle risk. Full suite now **1228 passed / 3
+skipped / 0 failed**.
