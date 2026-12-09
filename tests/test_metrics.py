@@ -25,12 +25,12 @@ Why each group of tests is here rather than in a smoke test:
 * **Route templates, never raw paths.** ``/api/v1/conversations/<uuid>`` must fold
   into one series. A conversation id in a label is unbounded cardinality and also a
   visitor correlation, which is why it is refused twice over.
-* **``/metrics`` is not published through Caddy.** Read from the real Caddyfile: an
+* **``/metrics`` has a loopback-only listener, not a public route.** R1 (=A, OPS-16)
+  put it on `127.0.0.1:8081` through Caddy and left the public `:80` site untouched; an
   unauthenticated public scrape endpoint would contradict §22's access control.
 """
 
 import os
-import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -43,147 +43,25 @@ import pytest
 from fastapi.testclient import TestClient
 
 from test_conversation import client  # noqa: F401  (module-scoped app/db fixture)
+from prometheus_text import _parse_exposition  # shared with test_metrics_exposure.py
 
 PASSWORD = "correct-horse-battery"
 METRICS_FIXTURE = "metrics-"
 CANARY = "CANARY-should-never-be-a-label"
 
-METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
-LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
-NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|NaN|[+-]?Inf)")
-
 
 # --------------------------------------------------------------------------- #
 # An independent reader for the exposition format
 # --------------------------------------------------------------------------- #
+#
+# Shared with `tests/test_metrics_exposure.py` (OPS-16), which validates the text the
+# internal listener returns. The parser lives in its own module so a listener test can
+# import it without the app fixtures or the `test_conversation` client this file pulls
 
 
 def parse_exposition(body: str) -> dict[str, dict]:
-    """Parse Prometheus text exposition format v0.0.4 into families.
-
-    Written from the specification and independent of ``app.observability.metrics``:
-    it re-derives the escaping rules rather than importing them, so a bug in the
-    renderer cannot be mirrored here. It is strict on purpose — an unescaped quote or
-    a missing ``# TYPE`` is an error, not a tolerated variant, because a real scraper
-    is strict too.
-
-    Raises ``AssertionError`` with the offending line for anything a scraper would
-    reject.
-    """
-    families: dict[str, dict] = {}
-
-    def unescape(value: str) -> str:
-        out, index = [], 0
-        while index < len(value):
-            char = value[index]
-            if char == "\\":
-                index += 1
-                assert index < len(value), f"dangling backslash in {value!r}"
-                escaped = value[index]
-                assert escaped in '\\"n', f"invalid escape \\{escaped} in {value!r}"
-                out.append({"\\": "\\", '"': '"', "n": "\n"}[escaped])
-            elif char == '"':
-                raise AssertionError(f"unescaped quote in label value {value!r}")
-            else:
-                out.append(char)
-            index += 1
-        return "".join(out)
-
-    for raw in body.splitlines():
-        if not raw.strip():
-            continue
-        if raw.startswith("# HELP "):
-            rest = raw[len("# HELP ") :]
-            name, _, help_text = rest.partition(" ")
-            assert METRIC_NAME.fullmatch(name), f"bad HELP name: {name!r}"
-            family = families.setdefault(name, {"help": None, "type": None, "samples": []})
-            # The spec allows ONE help line per name in the whole exposition. This
-            # assertion is why the renderer merges same-named families: the first
-            # version of this parser silently overwrote the duplicate and reported a
-            # clean parse of output that repeated `# HELP` 77 times on live data.
-            assert family["help"] is None, f"duplicate # HELP for {name}"
-            family["help"] = help_text
-            continue
-        if raw.startswith("# TYPE "):
-            rest = raw[len("# TYPE ") :]
-            name, _, type_name = rest.partition(" ")
-            assert METRIC_NAME.fullmatch(name), f"bad TYPE name: {name!r}"
-            assert type_name in {"counter", "gauge", "histogram", "summary"}, (
-                f"bad type {type_name!r}"
-            )
-            family = families.setdefault(name, {"help": None, "type": None, "samples": []})
-            assert family["type"] is None, f"duplicate # TYPE for {name}"
-            family["type"] = type_name
-            continue
-        assert not raw.startswith("#"), f"unexpected comment line: {raw!r}"
-
-        name, rest = None, raw
-        if "{" in raw:
-            name, _, rest = raw.partition("{")
-            # Label *values* legitimately contain braces — a route template is
-            # `/api/v1/conversations/{conversation_id}` — so the label block ends at
-            # the first `}` that is NOT inside a quoted value. Splitting on the first
-            # `}` regardless was a parser bug that read a valid line as malformed;
-            # it surfaced only in the full suite, once another test had recorded a
-            # templated route.
-            in_quote, escaped, end = False, False, None
-            for index, char in enumerate(rest):
-                if escaped:
-                    escaped = False
-                elif char == "\\" and in_quote:
-                    escaped = True
-                elif char == '"':
-                    in_quote = not in_quote
-                elif char == "}" and not in_quote:
-                    end = index
-                    break
-            assert end is not None, f"unterminated label block: {raw!r}"
-            labels_part, rest = rest[:end], rest[end + 1 :]
-            assert rest.strip() == "" or rest.strip()[0] not in "{}", (
-                f"stray brace: {raw!r}"
-            )
-            labels = {}
-            for item in re.finditer(
-                r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"', labels_part
-            ):
-                key = item.group(1)
-                assert LABEL_NAME.fullmatch(key), f"bad label name: {key!r}"
-                labels[key] = unescape(item.group(2))
-            assert labels_part.strip(), f"empty label set: {raw!r}"
-            # Every non-space run in the label block must be a whole `name="value"`.
-            joined = ",".join(
-                f'{m.group(1)}="{m.group(2)}"'
-                for m in re.finditer(
-                    r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"', labels_part
-                )
-            )
-            assert joined == labels_part, f"malformed label block: {labels_part!r}"
-        else:
-            name, _, rest = raw.partition(" ")
-
-        assert METRIC_NAME.fullmatch(name), f"bad sample name: {name!r}"
-        value_text = rest.strip()
-        assert NUMBER.fullmatch(value_text), f"bad sample value: {value_text!r}"
-
-        sample = {"labels": labels if "{" in raw else {}, "value": float(value_text)}
-        families.setdefault(name, {"help": None, "type": None, "samples": []})[
-            "samples"
-        ].append(sample)
-
-    # A family with samples but no TYPE is an exposition-format error, and the
-    # check is here rather than in the renderer because it is what a scraper does.
-    for name, family in families.items():
-        assert family["samples"], f"{name} declares a type but has no samples"
-        assert family["type"] is not None, f"{name} has samples but no # TYPE"
-        assert family["help"] is not None, f"{name} has samples but no # HELP"
-        # Duplicate (name, labels) pairs are the other way an exposition is invalid:
-        # a scraper rejects two samples for one series in one scrape.
-        seen = set()
-        for sample in family["samples"]:
-            key = tuple(sorted(sample["labels"].items()))
-            assert key not in seen, f"duplicate series {name}{dict(key)}"
-            seen.add(key)
-    return families
+    """Parse Prometheus exposition text. Kept as a name so this file reads unchanged."""
+    return _parse_exposition(body)
 
 
 def series(families: dict[str, dict], name: str, **labels) -> float | None:
@@ -866,20 +744,29 @@ def test_tenant_label_is_permitted_and_is_the_only_unbounded_one(
     }
 
 
-def test_metrics_is_not_routed_through_caddy() -> None:
-    """`/metrics` must not be published on the public origin.
+def test_metrics_is_not_routed_through_the_public_caddy_block() -> None:
+    """`/metrics` must not appear on the public origin.
 
-    §22 requires access control on observability. An unauthenticated scrape endpoint
-    reachable from the internet would be the opposite, so the Caddyfile is read as
-    evidence rather than trusted to stay correct.
+    §22 requires access control on observability. R1 (=A, OPS-16) resolved this by
+    giving `/metrics` a *loopback-only* Caddy listener instead of the public `:80`
+    block, so the Caddyfile does now contain the string — but only inside the `:8081`
+    site. The public `:80` site must still route `/metrics` to the dashboard's 404.
+    `tests/test_metrics_exposure.py` asserts the listener's routes; this guards the
+    public block against a later edit that widens it.
     """
     with open("caddy/Caddyfile", encoding="utf-8") as handle:
         caddyfile = handle.read()
 
-    assert "/metrics" not in caddyfile
-    # The API routes it does publish are all under /api/*; /metrics is outside that
-    # prefix, so it is not covered by the existing handle block either.
-    assert "handle /api/*" in caddyfile
+    # Routing assertions ignore comment-only lines ("/metrics" is named in the prose
+    # above the :8081 block to explain it); a comment is not a route.
+    directives = "\n".join(
+        line for line in caddyfile.splitlines() if not line.lstrip().startswith("#")
+    )
+    # Split at the internal listener so "the public block" is a real region, not a hope.
+    public_block, _, internal_block = directives.partition(":8081 {")
+    assert internal_block, "the :8081 internal listener is missing (OPS-16)"
+    assert "/metrics" not in public_block, "the public :80 site must not serve /metrics"
+    assert "handle /api/*" in public_block
 
 
 def test_metrics_is_mounted_outside_the_api_prefix(client: TestClient) -> None:

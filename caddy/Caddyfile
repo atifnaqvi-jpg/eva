@@ -48,3 +48,29 @@ handle {
 reverse_proxy dashboard:3000
 }
 }
+
+# Internal scrape listener (OPS-16; R1 = A, loopback-only).
+#
+# `/metrics` is unauthenticated by design (app/main.py): it carries no tenant content
+# but it does carry per-tenant counts, so §22's access control and a public scrape
+# cannot both hold. Public `:80` above deliberately gets NO `/metrics` handle; this
+# block is the only route to it, and compose publishes it on `127.0.0.1:8081` only.
+#
+# The address is `:8081`, not `127.0.0.1:8081`: the published port is DNAT'd to the
+# container's eth0, so a bind on the container's own loopback would accept the host
+# connection and then fail to reach the socket. The loopback control is the *publish*
+# address in compose.yaml; ufw is not widened and 8081 never listens on the tailnet.
+#
+# Two routes only. This is NOT a blanket proxy: without the explicit refusal below,
+# `reverse_proxy api:8000` on this listener would expose the entire unauthenticated
+# admin API off the public :80 block. `tests/test_metrics_exposure.py` asserts both
+# the allowed routes and that `/api/v1/*` is refused.
+:8081 {
+@scrape path /metrics /health
+handle @scrape {
+reverse_proxy api:8000
+}
+handle {
+respond "not found" 404
+}
+}

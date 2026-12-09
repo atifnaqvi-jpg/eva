@@ -184,6 +184,12 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      # OPS-16 (R1 = A). The internal scrape listener from caddy/Caddyfile, bound to the
+      # host's loopback only. The `127.0.0.1:` prefix is the entire access control: the
+      # container binds :8081 on its own interface (a bind on 127.0.0.1 inside the
+      # container would not receive the DNAT'd connection), and Docker publishes it to
+      # the host loopback alone. ufw is not widened and 8081 never listens on tailscale0.
+      - "127.0.0.1:8081:8081"
     environment:
       # Set for production (e.g. app.example.com) to enable automatic HTTPS.
       # Caddy's {$VAR:default} only falls back when the variable is unset, so the
