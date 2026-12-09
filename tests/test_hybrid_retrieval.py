@@ -422,7 +422,7 @@ def test_reranker_reorders_and_marks_the_response(migrated_db: str, app_session)
     result = pipeline.retrieve(
         app_session, tenant_id, vector, "refunds",
         version_ids=[version_id],
-        config=pipeline.BotRetrievalConfig(confidence_threshold=0.0),
+        config=pipeline.BotRetrievalConfig(confidence_threshold=0.0, rerank_enabled=True),
         reranker=_FixedReranker(marker="warranty"),
     )
     assert result.reranked is True
@@ -446,14 +446,15 @@ def test_broken_reranker_degrades_to_fused_order(migrated_db: str, app_session) 
     result = pipeline.retrieve(
         app_session, tenant_id, vector, "refunds",
         version_ids=[version_id],
-        config=pipeline.BotRetrievalConfig(confidence_threshold=0.0),
+        config=pipeline.BotRetrievalConfig(confidence_threshold=0.0, rerank_enabled=True),
         reranker=_BrokenReranker(),
     )
     assert result.chunks, "the fused order must survive a reranker outage"
     assert result.reranked is False, "the degradation must be visible to callers"
 
 
-def test_rerank_can_be_disabled_per_tenant(migrated_db: str, app_session) -> None:
+def test_rerank_is_opt_in_per_tenant(migrated_db: str, app_session) -> None:
+    """RAG-12 (R4 = off): a tenant opts in; the default is no reranker."""
     with psycopg.connect(_admin_dsn(migrated_db)) as conn:
         tenant_id = _tenant(conn)
         bot_id = _bot(conn, tenant_id)
@@ -461,13 +462,13 @@ def test_rerank_can_be_disabled_per_tenant(migrated_db: str, app_session) -> Non
     app_session.execute(
         text("SELECT set_config('app.tenant_id', :t, true)"), {"t": str(tenant_id)}
     )
-    assert pipeline.bot_config(app_session, tenant_id, bot_id).rerank_enabled is True
+    assert pipeline.bot_config(app_session, tenant_id, bot_id).rerank_enabled is False
 
     app_session.execute(
         text("UPDATE tenants SET settings = CAST(:s AS jsonb) WHERE id = :t"),
-        {"s": json.dumps({"retrieval": {"rerank": False}}), "t": str(tenant_id)},
+        {"s": json.dumps({"retrieval": {"rerank": True}}), "t": str(tenant_id)},
     )
-    assert pipeline.bot_config(app_session, tenant_id, bot_id).rerank_enabled is False
+    assert pipeline.bot_config(app_session, tenant_id, bot_id).rerank_enabled is True
 
 
 def test_apply_rerank_ignores_a_short_score_list() -> None:

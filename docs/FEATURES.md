@@ -65,7 +65,7 @@ mirrored in the frozen `docs/ARCHITECTURE.md`).
 | RAG-03 | Dense retrieval: pgvector HNSW cosine, filtered by `tenant_id` + published knowledge version | §10.3 | M2 | done (WP-09) — `retrieval/hybrid.dense_candidates`; tenant predicate proven with RLS bypassed |
 | RAG-04 | Sparse retrieval: PostgreSQL full-text search (`tsvector`) over the same chunks table | §10.3 | M2 | done (WP-09) — `sparse_candidates`, `ts_rank_cd` + `websearch_to_tsquery` |
 | RAG-05 | Reciprocal Rank Fusion merge of dense + sparse ranked lists | §10.3 | M2 | done (WP-09) — `k=60`, total order (dense rank → ordinal → id) for determinism |
-| RAG-06 | Optional rerank of top-20 → top-5 (cross-encoder or LLM), enabled by default, per-tenant configurable | §10.3 | M2 | done (WP-09) — `Reranker` protocol, on by default, `tenants.settings.retrieval.rerank` per tenant, failures degrade to RRF order. No production reranker wired: none is specified (§8.7) |
+| RAG-06 | Optional rerank of top-20 → top-5 (cross-encoder or LLM), enabled by default, per-tenant configurable | §10.3 | M2 | done (WP-09) - seam and degradation path only; no production reranker wired. Live reranking is RAG-12. (RAG-12 later wired the real cross-encoder and, per R4, the default became **off**, not the "on by default" this row's title described — the title is left as the blueprint's, the corrected behaviour is here.) |
 | RAG-07 | Confidence floor: below-threshold retrieval declines and offers handover instead of guessing | §10.3, §10.4; R19 | M2 | done (WP-09) — declines with `below_confidence_floor` vs `no_candidates`; handover UX lands with WP-11 |
 | RAG-08 | Citation payload on every answer (document name + section + URL where applicable) | §10.4 | M2 | done (WP-11/16) — `chunk_id`, `document`, `section` (from chunk metadata), `page`, `uri`, `score`; persisted on the assistant row as well as streamed; `uri` present as an explicit `null` when the source has no URL (an FAQ) rather than omitted |
 | RAG-09 | Versioned chunks + atomic publish/rollback via the bot's `active_knowledge_version_id` pointer | §10.5, §17.3 | M1 | done (WP-08) — `POST /knowledge/publish` and `/knowledge/rollback` share one pointer swap; model switch proven in `test_embedding_model_switch.py`, rollback also verified against the live stack |
@@ -197,6 +197,18 @@ mirrored in the frozen `docs/ARCHITECTURE.md`).
 | FUT-02 | `Connector` protocol with separate `read`/`write` methods + empty connector registry (zero concrete connectors) | §14; R21 | M0 | done (`app/integrations/connector.py`; registry empty) |
 | FUT-03 | SSO-ready schema: `users.auth_provider` (default `password`) + `external_identity` nullable — adding SSO needs no migration | §16.1; R28 | M0 | done (WP-02) |
 | FUT-04 | Single-tenant deployment readiness: same schema on a dedicated database (no code fork) | §16.3; R13 | M6 | done (WP-35, `0f80e84`; `scripts/fut04_single_tenant.py check` migrates two scratch databases from the same code and diffs 19 tables / 156 columns / 17 policies+predicates / 19 grants / 47 indexes / 63 constraints / 3 extensions / RLS flags; identical. Defect found and fixed in the same commit: `worker`'s `APP_DATABASE_URL` hard-coded `/eva` while `api` followed `${POSTGRES_DB}`, so a dedicated deployment had the API reading one database and its ingestion worker writing to another. Verified through the `api` image against a dedicated database: register 201, `/auth/me` `/bots` `/conversations` `/analytics/summary` `/health` all 200, tenant absent from the shared DB. Reason: PLAN §8.36) |
+
+---
+
+## M7 — Metrics exposure & wired reranker
+
+Rows added 2026-12-09 to close the two live drifts in PLAN §8.51. M0–M6 rows above are
+not retroactively edited (their history is fixed). Rulings: `docs/RULINGS-OPS16-RAG12.md`.
+
+| ID | Feature | Source | Milestone | Status |
+|---|---|---|---|---|
+| OPS-16 | Scrape `/metrics` without publishing it: a loopback-only Caddy listener proxies `/metrics` and `/health` to `api:8000`; the public `:80` origin never gains a `/metrics` handle and ufw is not widened | §22, §27; R1 = A | M7 | done (see commit sha + evidence line below) |
+| RAG-12 | Wired reranker: real cross-encoder in the `embed` service, `RemoteReranker`, `rerank_score` field, three call sites, factory default off, golden-set measurement | §10.3; R2 = A, R3 = A, R4 = off | M7 | done (see commit sha + evidence line below) |
 
 ---
 

@@ -45,6 +45,7 @@ from app.conversation.memory import load_history
 from app.ingestion.tokens import count_tokens
 from app.retrieval import pipeline as retrieval
 from app.retrieval import embedding
+from app.retrieval import rerank
 from app.retrieval.embedding import EmbeddingProvider
 from app.retrieval.priority import source_weights
 from app.observability import logs as obs_logs
@@ -446,10 +447,20 @@ async def _turn_events(
     # remote embedder being unreachable, and both surface here — on the first turn,
     # after the visitor has already asked a reasonable question. Letting it raise
     # turned every such deployment into a 500 for every visitor.
+    retrieval_settings = (context.get("tenant_settings") or {}).get("retrieval") or {}
     config = retrieval.BotRetrievalConfig(
+        rerank_enabled=bool(retrieval_settings.get("rerank", False)),
         confidence_threshold=float(context["confidence_threshold"]),
         source_weights=source_weights(context.get("tenant_settings")),
+        rerank_in=retrieval.clamp_window(retrieval_settings.get("rerank_in"), retrieval.DEFAULT_RERANK_IN),
+        rerank_out=retrieval.clamp_window(retrieval_settings.get("rerank_out"), retrieval.DEFAULT_RERANK_OUT),
     )
+    # RAG-12 (R4 = off). The turn loop built no reranker, so the stage was a pass-through
+    # and `reranked` was always false. It is now wired through the same factory the draft
+    # preview reads, so a preview and a live turn agree on ordering. Default off: the
+    # factory returns None unless the tenant opted in, and a None reranker with the flag
+    # off is exactly the pass-through behaviour this replaces.
+    active_reranker = reranker or rerank.default_reranker(retrieval_settings)
     # OPS-14. Everything needed from the database is already in hand (`context`,
     # `history`, `version_ids` are plain values), so the transaction is closed before
     # the embed round trip. Without this the turn holds a pooled connection for the
@@ -474,7 +485,7 @@ async def _turn_events(
             retrieval_span.set_attribute("retrieval.candidates", len(version_ids))
             result = retrieval.retrieve(
                 session, tenant_id, question_vector, question,
-                version_ids=version_ids, config=config, reranker=reranker,
+                version_ids=version_ids, config=config, reranker=active_reranker,
             )
             retrieval_span.set_attribute("retrieval.declined", result.declined)
             tracing.set_attributes(

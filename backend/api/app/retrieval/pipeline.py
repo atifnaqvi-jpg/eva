@@ -52,12 +52,18 @@ DECLINE_BELOW_FLOOR = "below_confidence_floor"
 
 @dataclass(frozen=True)
 class BotRetrievalConfig:
-    rerank_enabled: bool = True
+    # RAG-12 (R4 = off). Default off everywhere: a config built without reading tenant
+    # settings gets no reranker, which is the pass-through behaviour and the safe default.
+    rerank_enabled: bool = False
     confidence_threshold: float = DEFAULT_CONFIDENCE_FLOOR
     candidates: int = DEFAULT_CANDIDATES
     source_weights: dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_SOURCE_WEIGHTS)
     )
+    # RAG-12: the rerank window. Clamped to [1, MAX_CANDIDATES] where it is read, so a
+    # bad tenant setting narrows or widens within bound rather than raising mid-turn.
+    rerank_in: int = DEFAULT_RERANK_IN
+    rerank_out: int = DEFAULT_RERANK_OUT
 
 
 def active_set_id(session: Session, tenant_id: UUID, bot_id: UUID) -> UUID | None:
@@ -136,10 +142,34 @@ def bot_config(session: Session, tenant_id: UUID, bot_id: UUID) -> BotRetrievalC
         return BotRetrievalConfig()
     retrieval = (row["settings"] or {}).get("retrieval") or {}
     return BotRetrievalConfig(
-        rerank_enabled=bool(retrieval.get("rerank", True)),
+        # RAG-12 (R4 = off). A tenant opts in with settings.retrieval.rerank=true. Before
+        # RAG-12 this defaulted True, but the stage was a pass-through with no reranker,
+        # so the default meant nothing; now that a reranker can be present, "on" has to be
+        # a deliberate tenant choice, not an inherited default from a stage that did not
+        # exist.
+        rerank_enabled=bool(retrieval.get("rerank", False)),
         confidence_threshold=float(row["confidence_threshold"]),
         source_weights=source_weights(row["settings"]),
+        rerank_in=clamp_window(retrieval.get("rerank_in"), DEFAULT_RERANK_IN),
+        rerank_out=clamp_window(retrieval.get("rerank_out"), DEFAULT_RERANK_OUT),
     )
+
+
+def clamp_window(value: object, default: int) -> int:
+    """Clamp a tenant's ``rerank_in``/``rerank_out`` to [1, MAX_CANDIDATES].
+
+    A non-integer or absent setting falls back to ``default`` rather than raising: a
+    misconfigured window must not turn every turn into a 500. Out-of-range integers are
+    clamped, not obeyed (RAG-12 §2.5) — 500 candidates is bounded, but 0 or a million
+    is not a window.
+    """
+    from app.retrieval.hybrid import MAX_CANDIDATES
+
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(number, MAX_CANDIDATES))
 
 
 def retrieve(
@@ -151,10 +181,15 @@ def retrieve(
     version_ids: list[UUID],
     config: BotRetrievalConfig | None = None,
     reranker: Reranker | None = None,
-    rerank_in: int = DEFAULT_RERANK_IN,
-    rerank_out: int = DEFAULT_RERANK_OUT,
 ) -> RetrievalResult:
-    """Dense + sparse -> RRF -> rerank -> floor. Never returns an unranked list."""
+    """Dense + sparse -> RRF -> rerank -> floor. Never returns an unranked list.
+
+    The rerank window now comes from ``config`` (RAG-12): ``bot_config`` clamps it, so a
+    caller cannot widen it beyond ``MAX_CANDIDATES`` by passing an argument here. The
+    previous ``rerank_in``/``rerank_out`` parameters are folded into the config for the
+    same reason the floor is — two sources would let the preview and the turn loop
+    disagree about the window they read the floor over.
+    """
     config = config or BotRetrievalConfig()
 
     dense = dense_candidates(
@@ -188,8 +223,8 @@ def retrieve(
     fused = apply_source_priority(fused, kinds, config.source_weights)
 
     ranked, reranked = apply_rerank(
-        reranker, question, fused[:rerank_in],
-        keep=rerank_out, on=config.rerank_enabled,
+        reranker, question, fused[:config.rerank_in],
+        keep=config.rerank_out, on=config.rerank_enabled,
     )
     best = max((c.score for c in ranked), default=0.0)
 

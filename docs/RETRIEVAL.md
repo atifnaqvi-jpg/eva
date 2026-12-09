@@ -23,7 +23,7 @@ question
   → [3] sparse candidates  (tsvector FTS, ts_rank_cd) ─┘  tenant+version filtered
   → [4] RRF merge                       (k = 60)
   → [5] source priority boost           (R18 weighted, §7)
-  → [6] rerank top-20 → top-5           (optional, on by default)
+  → [6] rerank top-20 → top-5           (optional, OFF by default; see §6)
   → [7] confidence floor                → DECLINE below threshold
   → [8] citations
 ```
@@ -118,8 +118,17 @@ rows, and keeping fusion out of SQL keeps it testable without a database.
 
 ## 6. Rerank
 
-Optional, **on by default**, per-tenant configurable (RAG-06). Input: the fused
-top-20. Output: top-5.
+Optional, **OFF by default**, per-tenant configurable (RAG-06 for the seam, RAG-12 for the
+wired implementation; R4). Input: the fused top-20. Output: top-5.
+
+**Status: wired but disabled (RAG-12).** The stage is a real cross-encoder served from the
+existing `embed` service, but the golden-set measurement did not justify turning it on: the
+baseline already scores recall@5 = 1.0 and MRR = 1.0 with the hashing embedder the CI gate
+uses, and a rerun on the real `bge-m3` embedder showed the reranker adding **> 2 s** at p95
+while recall@5 stayed flat and MRR fell slightly. R4 keeps `settings.retrieval.rerank`
+defaulting to **false**; a tenant opts in, and enablement is a measurement's decision, not a
+preference. When off, `apply_rerank` is a pass-through and the response says
+`reranked: false`.
 
 A reranker is a cross-encoder or an LLM scoring `(question, chunk)` jointly. It is
 the main lever on answer quality once recall is adequate, and it is the one stage
@@ -129,12 +138,15 @@ that can be turned off to trade quality for latency and cost.
 error or malformed response → log, keep the RRF order, and mark the response
 `reranked: false`. Silently degrading to RRF is strictly better than failing a
 customer's question, and the flag makes the degradation visible to the eval
-harness so it cannot become invisible drift.
+harness so it cannot become invisible drift. `RemoteReranker` uses a short (2 s)
+timeout and lets HTTP errors and timeouts propagate to `apply_rerank`, which is the
+only place that degrades — the client does not swallow them.
 
-**Model is not specified by the blueprint.** It is a config default
-(`RERANK_MODEL`), and the eval harness (§WP-10) is what makes changing it
-measurable. The default must not send tenant text to a third party without a
-ruling — see §9.
+**The model is `cross-encoder/ms-marco-MiniLM-L-6-v2`** (R3), run inside the `embed`
+container so no tenant text leaves the box. `RERANK_MODEL` is **not** an env var in code —
+the model name is the module constant `RERANK_MODEL_NAME` in `backend/embed/service.py`,
+overridable with `RERANK_MODEL_NAME` if ever needed. A prior revision of this section named
+`RERANK_MODEL` as if it existed; it does not.
 
 ## 7. Knowledge priority (R18) — a weighted boost on the fused score
 
@@ -181,9 +193,11 @@ The floor is the primary hallucination control (§10.3.5, §10.4, R19). It is a
 
 Default: `confidence_threshold = 0.55` on the bot row (already the schema default).
 
-Evaluation input: the score of the best chunk **after** reranking, expressed as
-similarity in `[0, 1]`. If reranking succeeded, that is the reranker's calibrated
-score; if it was skipped or failed, it is the dense similarity.
+Evaluation input: the **dense cosine similarity** of the best chunk, in `[0, 1]` (R2). The
+floor reads `RankedChunk.score`, which stays the cosine after reranking; the reranker's
+value lives in `rerank_score` and orders the list but never decides confidence. Mixing a
+logit-derived score into a cosine threshold is the category error this separation avoids —
+reordering only, no threshold recalibration.
 
 Behaviour:
 

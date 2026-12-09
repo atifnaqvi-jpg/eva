@@ -60,6 +60,10 @@ class RankedChunk:
     # multiplier applied to ``rrf_score``. Carried for diagnostics, not re-read.
     source_kind: str | None = None
     priority_weight: float = 1.0
+    # Set by the rerank stage (RAG-12, R2 = A): the cross-encoder's relevance in [0, 1].
+    # Deliberately separate from ``score``, which stays the cosine similarity the
+    # confidence floor is defined against — ordering changes, confidence does not.
+    rerank_score: float | None = None
 
     @property
     def ordinal(self) -> int:

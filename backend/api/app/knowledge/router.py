@@ -24,6 +24,7 @@ from app.ingestion.types import ContentMismatch, CorruptDocument, UnsupportedFor
 from app.ingestion.pipeline import ingest_bytes
 from app.knowledge import service as knowledge
 from app.retrieval import pipeline as retrieval
+from app.retrieval import rerank
 from app.retrieval.embedding import default_embedder
 from app.retrieval.priority import source_weights
 from app.security.client_ip import client_ip
@@ -435,26 +436,36 @@ def preview(
         return PreviewResponse(hits=[], version_ids=[], declined=True, reason="no_versions")
 
     vector = _embedder().embed([body.question])[0]
-    # Priority weights come from the same tenant config the live path reads: a
-    # preview that ranked differently from production would be a diagnostic that
-    # disagrees with the thing it diagnoses.
+    # Priority weights and the rerank switch come from the same tenant config the live
+    # path reads: a preview that ranked differently from production would be a
+    # diagnostic that disagrees with the thing it diagnoses (RAG-12).
     tenant_settings = session.execute(
         text("SELECT settings FROM tenants WHERE id = :t"),
         {"t": str(user.tenant_id)},
     ).scalar()
+    preview_retrieval = (tenant_settings or {}).get("retrieval") or {}
     config = retrieval.BotRetrievalConfig(
-        candidates=max(body.limit, 20), source_weights=source_weights(tenant_settings)
+        rerank_enabled=bool(preview_retrieval.get("rerank", False)),
+        confidence_threshold=(
+            body.confidence_threshold
+            if body.confidence_threshold is not None
+            else retrieval.DEFAULT_CONFIDENCE_FLOOR
+        ),
+        candidates=max(body.limit, 20),
+        source_weights=source_weights(tenant_settings),
+        rerank_in=retrieval.clamp_window(
+            preview_retrieval.get("rerank_in"), retrieval.DEFAULT_RERANK_IN
+        ),
+        rerank_out=retrieval.clamp_window(
+            preview_retrieval.get("rerank_out"), retrieval.DEFAULT_RERANK_OUT
+        ),
     )
-    if body.confidence_threshold is not None:
-        config = retrieval.BotRetrievalConfig(
-            rerank_enabled=config.rerank_enabled,
-            confidence_threshold=body.confidence_threshold,
-            candidates=config.candidates,
-            source_weights=config.source_weights,
-        )
+    # The preview uses the same reranker factory the turn loop does, so a preview that
+    # says "reranked: true" and a live turn serving the same corpus agree on order.
+    preview_reranker = rerank.default_reranker(preview_retrieval)
     result = retrieval.retrieve(
         session, user.tenant_id, vector, body.question,
-        version_ids=version_ids, config=config,
+        version_ids=version_ids, config=config, reranker=preview_reranker,
     )
     citations = retrieval.citations(session, user.tenant_id, result.chunks)
     # OPS-15. A preview reads the *draft*, which visitors cannot see, so it is an access
