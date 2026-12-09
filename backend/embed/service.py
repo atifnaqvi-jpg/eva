@@ -19,6 +19,7 @@ import math
 import os
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -29,6 +30,70 @@ MODEL_NAME = os.environ.get("EMBEDDING_MODEL_NAME", "BAAI/bge-m3")
 MODEL_KEY = os.environ.get("EMBEDDING_MODEL_KEY", "bge-m3")
 BATCH_SIZE = int(os.environ.get("EMBEDDING_BATCH_SIZE", "8"))
 MAX_BATCH = int(os.environ.get("EMBEDDING_MAX_BATCH", "64"))
+
+# OPS-17. compose caps this container at 2.0 CPUs, but torch defaults its OpenMP pool
+# to the *host* core count (8 here) and runs every inference on 8 threads over 2 cores
+# — measured ~12x slower than pinning to the cap (PLAN 8.52). This constant is the
+# fallback when the cgroup limit cannot be read; the effective limit is read from the
+# cgroup at load time so the pinning follows the cap if it changes.
+EMBED_CPU_THREADS = int(os.environ.get("EMBED_CPU_THREADS", "2"))
+
+
+def _effective_cpu_limit(cgroup_root: str = "/sys/fs/cgroup") -> int:
+    """The container's CPU quota, in whole cores, or ``EMBED_CPU_THREADS`` if unreadable.
+
+    cgroup v2 exposes ``cpu.max`` as ``"<quota> <period>"`` (``"max"`` = no limit);
+    v1 exposes the quota and period in two files. Both are read here rather than calling
+    a helper library, because the pinning has to work before any dependency is imported.
+    ``cgroup_root`` is a seam for tests; production always uses the default.
+    """
+    root = Path(cgroup_root)
+    try:
+        fields = (root / "cpu.max").read_text().split()
+        if len(fields) >= 2 and fields[0] != "max":
+            quota, period = int(fields[0]), int(fields[1])
+            if quota > 0 and period > 0:
+                return max(1, math.ceil(quota / period))
+    except (FileNotFoundError, ValueError, NotADirectoryError):
+        pass
+    try:
+        quota = int((root / "cpu" / "cpu.cfs_quota_us").read_text())
+        period = int((root / "cpu" / "cpu.cfs_period_us").read_text())
+        if quota > 0 and period > 0:
+            return max(1, math.ceil(quota / period))
+    except (FileNotFoundError, ValueError, NotADirectoryError):
+        pass
+    return EMBED_CPU_THREADS
+
+
+def _configure_threads(torch_module=None) -> int:
+    """Pin torch's intra-op threads to the container's own CPU limit (OPS-17).
+
+    Returns the thread count it set, so a caller (or a probe) can assert it. The
+    inter-op call may be made only once per process and raises ``RuntimeError`` on a
+    second attempt; that is expected — the first call is the one that matters — so it
+    is swallowed. ``set_num_threads`` is safe to call repeatedly.
+    """
+    target = min(os.cpu_count() or 1, _effective_cpu_limit())
+    if torch_module is None:  # pragma: no cover - exercised in the container, not CI
+        import torch as torch_module
+    torch_module.set_num_threads(target)
+    try:
+        torch_module.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # already configured earlier in this process
+    return target
+
+
+# Earliest safe point: configure before the lifespan loads the encoder, so the first
+# forward pass does not run on 8 threads against 2 cores. Import-guarded because the
+# API test image carries no torch and imports this module only to exercise its shape.
+try:
+    import torch as _torch
+
+    _configure_threads(_torch)
+except ImportError:  # pragma: no cover - the test image has no torch
+    _torch = None
 
 # RAG-12 (R3 = A). The reranker is a self-hosted cross-encoder served from this same
 # process, because torch and sentence-transformers already live here and a new
@@ -68,6 +133,9 @@ class EmbedResponse(BaseModel):
 def _load():
     global _model
     if _model is None:
+        # OPS-17: pin intra-op threads to the CPU cap before the encoder's first pass.
+        # Idempotent with the module-level call; explicit here so encoder load owns it.
+        _configure_threads(_torch)
         from sentence_transformers import SentenceTransformer
 
         logger.info("loading %s", MODEL_NAME)
@@ -130,6 +198,10 @@ class RerankResponse(BaseModel):
 def _load_reranker():
     global _reranker
     if _reranker is None:
+        # OPS-17: pin the intra-op pool before the cross-encoder's first forward pass.
+        # The module-level call already set it; repeating here is idempotent and keeps
+        # the pinning local to the model it protects.
+        _configure_threads(_torch)
         from sentence_transformers import CrossEncoder
 
         logger.info("loading reranker %s", RERANK_MODEL_NAME)
