@@ -4593,18 +4593,19 @@ factory returns no reranker unless `settings.retrieval.rerank` is true, so the d
 off everywhere.
 
 **The measurement said no, which is the outcome R4 anticipated.** Golden set, real
-bge-m3, through the live `/rerank`: off recall@5 1.0 / MRR 1.0 / p95 21 ms; on recall@5
-1.0 / MRR 0.9889 / p95 2292 ms (60 s client timeout — the 2 s production timeout
-degrades every call, which also measures "no"). MRR fell and p95 rose ~2271 ms against a
-150 ms budget, so the wiring ships and reranking stays off; `tests/eval/baseline.json`
-was not touched. The delta to carry forward: the fused RRF list is already at MRR 1.0 on
-this golden set, so there is no headroom for a reranker to recover — the case for
-enabling it does not exist on this data.
+bge-m3, through the live `/rerank`: off recall@5 1.0 / MRR 1.0; on recall@5 1.0 / MRR
+0.9889. MRR fell, and the 20-text call timed out at 60 s. **That latency was later shown
+to be a thread-configuration defect, not the model — fixed under OPS-17 (below); a
+20-text `/rerank` at the production `timeout=2.0` now returns in 241 ms.** The quality
+half is unchanged: the fused RRF list is already at MRR 1.0 on this golden set, so there
+is no headroom for a reranker to recover. Reranking ships wired and **off**; the case
+for enabling it needs a harder corpus than this one. `tests/eval/baseline.json` was not
+touched.
 
-**Pre-existing, not fixed here:** CI `test` has been red since `913b345` (content-hashed
-widget bundle) on 5 widget asset/serving tests that assert a literal `app.js` URL; the
-failure reproduces identically at clean HEAD `24a760c` and the widget subtree is not in
-this work's scope. Recorded so it is not mistaken for this change.
+**CI `test` was red on these shas:** from `913b345` (content-hashed widget bundle) on 5
+widget asset/serving tests asserting a literal `app.js` URL — a pre-existing drift,
+reproduced identically at clean HEAD `24a760c`, unrelated to OPS-16/RAG-12. Fixed
+separately under WIDG-18 (`8921f3a`); see below.
 
 ### WIDG-18 — the drift `913b345` left behind (2026-12-09)
 
@@ -4632,3 +4633,47 @@ checked: `build.mjs` **renames** `app.js` → the hashed name, so no plain `app.
 (the old tests were failing, not passing off a leftover), and `dist/` is gitignored, so
 CI builds fresh and carries no stale-bundle risk. Full suite now **1228 passed / 3
 skipped / 0 failed**.
+
+### OPS-17 — the RAG-12 latency was a thread configuration, not the model (2026-12-09)
+
+RAG-12 concluded reranking was "not justified" partly on a ~2.3 s 20-text rerank. That
+number was not the cross-encoder's cost: `compose.yaml` caps `embed` at 2.0 CPUs, but the
+service never called `torch.set_num_threads`, so torch defaulted its OpenMP pool to the
+**host** core count (8) and ran every inference on 8 threads over 2 cores. The same
+defect applied to the BGE-M3 encoder, which runs on **every turn**, so it was costing
+latency on all traffic with reranking off.
+
+`_effective_cpu_limit()` reads the container's own quota (cgroup v2 `cpu.max`, falling
+through to the v1 `cfs_quota_us`/`cfs_period_us` pair, then to an `EMBED_CPU_THREADS`
+constant) rather than hardcoding 2, so the pinning follows the cap if `compose.yaml`
+changes. `_configure_threads()` pins `min(os.cpu_count(), limit)` intra-op and 1
+inter-op; `set_num_interop_threads` may be called only once per process and raises on a
+second call, which is swallowed because the first call is the one that matters. It runs
+at import (the earliest safe point, before the lifespan loads the encoder) and again at
+each model load.
+
+Measured through the real `/embed` route with the model resident, before and after
+(`ff056a5`):
+
+| | BEFORE (8 threads) | AFTER (2 threads) | speedup |
+|---|---|---|---|
+| 1 query, median | 5045 ms | 399 ms | **12.6x** |
+| 1 query, p95 | 9494 ms | 1118 ms | |
+| 8 chunks, median | 4661 ms | 2450 ms | **1.9x** |
+
+The 8-chunk batch improves far less because a batched forward pass is less thread-bound
+than a single short sequence — the honest number, not presented as 12x. The rerank case
+the defect was found on: a 20-text `/rerank` through `RemoteReranker` at the production
+`timeout=2.0` **succeeds in 241 ms** (previously `ReadTimeout` at 2292 ms).
+
+**This does not re-enable reranking (R4 stands).** The latency blocker is gone, but the
+quality case was always the separate one: the golden set is at MRR 1.0 with no headroom,
+so better latency changes nothing about whether reranking helps. That needs a harder
+corpus. The RAG-12 row now says so.
+
+`tests/test_embed_thread_pinning.py` (9 tests) asserts the pin target is the cgroup limit
+rather than `os.cpu_count()`; the mutation (`target = os.cpu_count()`) fails it with
+`assert 8 == 2`. The test imports the service without torch (absent from the API image)
+and drives `_configure_threads` with a stand-in plus a real temp cgroup directory; the
+real process-wide count (`torch.get_num_threads() == 2`) is the container probe recorded
+in the row.
