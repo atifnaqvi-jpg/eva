@@ -4511,7 +4511,7 @@ checklist JSON, so the green run covers both.
 
 ---
 
-## 8.51 RECONCILIATION (2026-12-09) — docs vs developed, and the two live gaps
+## 8.53 RECONCILIATION (2026-12-09) — docs vs developed, and the two live gaps
 
 Method: parsed all 120 registry rows from `docs/FEATURES.md` (columns
 `ID | Feature | Source | Milestone | Status`), then verified a representative sample
@@ -4685,7 +4685,7 @@ built 41 s *before* `ff056a5` and so described the old 8-thread code:
 * rerank, 20 pairs through `POST /rerank`: **1701 ms** (cold model load), **385 ms**,
   **229 ms**.
 * `RemoteReranker(timeout=2.0)` over 20 texts → **SUCCESS**, 20 scores, first `0.0891`.
-  Was `ReadTimeout` — this is the blocker PLAN 8.52 named, now closed.
+  Was `ReadTimeout` — the blocker the RAG-12 measurement above recorded, now closed.
 * encoder (`POST /embed`): 1 query ×10 → **median 441 ms** (min 422, max 2139); 8 texts
   ×5 → **median 1325 ms** (min 1280, max 1782); dim 1024.
 
@@ -4712,3 +4712,51 @@ a smaller embedding model, more CPU for `embed`, a GPU, or leaning harder on the
 content-hash query-embedding cache. None is chosen or implemented here — the first three
 touch §20.1 capacity or add a resource and need a ruling under G3; the cache option is
 code-only. Do not start it in this turn.
+
+*(Update 2026-12-10: the CPU option has since been measured and shipped — see §8.55.
+OPS-18 stays open with three levers; the block above records its state on 2026-12-09.)*
+
+---
+
+## 8.54 OPS-17 — pin torch inference threads to the container CPU cap (2026-12-10, code `ff056a5`)
+
+`compose.yaml` caps `embed` at a fixed CPU count, but the service never called
+`torch.set_num_threads`, so torch defaulted its OpenMP intra-op pool to the **host** core
+count (8). Every inference ran 8 threads over a 2-core cap and thrashed. `_effective_cpu_limit()`
+now reads the container's own cgroup quota (`cpu.max`, → v1 files → a constant), and
+`_configure_threads()` pins `min(os.cpu_count(), limit)` intra-op and 1 inter-op — at import
+and at each model load. Because the pin follows the *quota* rather than a hardcoded number,
+it adapted to the later cap increase (§8.55) with **no code change**.
+
+Operator-measured on the live stack 2026-12-10, against a rebuilt image: rerank 20 pairs
+1701 ms (cold) / 385 / 229 ms; `RemoteReranker(timeout=2.0)` 20 texts → SUCCESS (20 scores,
+first 0.0891), previously `ReadTimeout`; encoder `POST /embed` 1 query median 441 ms,
+8 texts median 1325 ms, dim 1024. Threads were 8 on a 2-CPU cap; the probe must import the
+module (`import service, torch`) or it falsely reads 8. `tests/test_embed_thread_pinning.py`
+(9 tests); mutation `target = os.cpu_count()` → `assert 8 == 2`.
+
+## 8.55 OPS-18 (partial) — the CPU lever, measured and shipped (2026-12-10, code `6b16173`)
+
+The first of OPS-18's four levers was tried and kept: `compose.yaml` `embed` `cpus: "2.0"`
+→ `"4.0"` (`6b16173`). No code change was needed because §8.54's cgroup-derived pinning
+followed the new quota — `torch.get_num_threads()` reported 4 after the bump, and that is
+what made the change safe.
+
+Operator-measured on the live stack, loop idle (loadavg 0.87), 10 runs per point, thread
+pinning active in both configurations:
+
+| | 2 CPUs | 4 CPUs | change |
+|---|---|---|---|
+| 1 query text, median | 470 ms | **286 ms** | −39% |
+| 1 query, min / p95 | 413 / 762 ms | 206 / 590 ms | |
+| 8 texts, median | 1169 ms | **850 ms** | −27% |
+| rerank 20 pairs | 212 ms | 211 ms | unchanged (never CPU-bound) |
+
+Three levers remain **open**, none adopted: a smaller embedding model
+(`bge-small-en-v1.5`, 33M, 384-dim, ~50 ms/text — not a win to take without measuring the
+quality loss, and 1024→384 dims is a full re-ingestion under ARCHITECTURE 16.1); a GPU (a
+new host resource, G3 ruling first); the query cache (marginal — in-process and per worker,
+71% of live messages distinct). Residual: **p95 still ~590 ms**, the tail improved less than
+the median (shared-host variance). The blocker for any model swap is that the golden set is
+at MRR 1.0 with no headroom to measure degradation — the same gap that blocked RAG-12.
+OPS-18 is **partially addressed, not closed**.

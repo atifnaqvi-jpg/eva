@@ -2,13 +2,13 @@
 
 Status: **draft, awaiting operator rulings.** Nothing in this file authorises a build.
 Date: 2026-12-09 (authored by Talos).
-Scope: closes exactly the two drifts recorded in PLAN §8.51. No other work is in scope.
+Scope: closes exactly the two drifts recorded in PLAN §8.53. No other work is in scope.
 
 ---
 
 ## 0. What this plan is, and what it is not
 
-A reconciliation pass over `docs/FEATURES.md` against the repository (PLAN §8.51) found
+A reconciliation pass over `docs/FEATURES.md` against the repository (PLAN §8.53) found
 all 120 rows `done` and the code behind them present. Two rows were nonetheless not
 *usable*:
 
