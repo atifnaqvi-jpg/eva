@@ -98,7 +98,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "2.0"
+          cpus: "4.0"
           # BGE-M3 measured 2.3-3.2 GiB resident (PLAN 8.2).
           memory: 5g
     environment:
