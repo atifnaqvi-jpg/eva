@@ -264,6 +264,37 @@ class QueryEmbeddingCache:
 
 _query_cache = QueryEmbeddingCache()
 
+_shared_cache = None
+
+
+def shared_cache():
+    """The process-wide shared query cache (OPS-19).
+
+    Built lazily so importing this module stays cheap and a test can construct one
+    without touching Redis. ``EMBEDDING_QUERY_CACHE_SHARED=off`` disables the tier
+    without changing any other behaviour.
+    """
+    global _shared_cache
+    if _shared_cache is None:
+        from app.config import REDIS_URL
+
+        enabled = str(
+            __import__("os").environ.get("EMBEDDING_QUERY_CACHE_SHARED", "on")
+        ).strip().lower() not in ("0", "false", "off", "no")
+        per_tenant = int(
+            __import__("os").environ.get("EMBEDDING_QUERY_CACHE_PER_TENANT", "128")
+        )
+        if enabled:
+            from app.retrieval.redis_query_cache import RedisQueryCache
+
+            _shared_cache = RedisQueryCache(REDIS_URL, per_tenant_entries=per_tenant)
+        else:
+            from app.retrieval.redis_query_cache import RedisQueryCache
+
+            _shared_cache = RedisQueryCache(None, per_tenant_entries=per_tenant)
+    return _shared_cache
+
+
 
 def query_cache() -> QueryEmbeddingCache:
     return _query_cache
@@ -287,8 +318,23 @@ async def embed_query(
     hit = cache.get(key)
     if hit is not None:
         return hit
+
+    # OPS-19. Second tier, shared by every API worker. A miss here is the normal
+    # case (most questions are unique) and costs one Redis round trip; an outage
+    # costs the same as a miss, because the tier degrades to None rather than
+    # raising. The digest is the same sha256 the in-process key already carries.
+    digest = key[3]
+    shared_hit = shared_cache().get(
+        tenant_id, provider.key, provider.dimension, digest
+    )
+    if shared_hit is not None:
+        # Populate the in-process tier so a repeat on this worker costs no Redis.
+        cache.put(key, shared_hit)
+        return shared_hit
+
     vector = (await asyncio.to_thread(provider.embed, [text]))[0]
     cache.put(key, vector)
+    shared_cache().put(tenant_id, provider.key, provider.dimension, digest, vector)
     return list(vector)
 
 
