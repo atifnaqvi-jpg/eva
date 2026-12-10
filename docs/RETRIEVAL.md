@@ -239,3 +239,58 @@ the M2 gate report instead of being implied by green unit tests:
 - HNSW index selection and behaviour at real row counts.
 - Real `ts_rank_cd` ordering on real English text.
 - Model-dependent score scale, and therefore threshold calibration.
+
+
+## 11. The query-embedding cache (OPS-19)
+
+Two tiers, cheapest first:
+
+```
+question
+  → in-process dict        (per worker, 128 entries, ~0 ms)
+  → Redis                  (shared by every worker, per-tenant budget, ~1 ms)
+  → POST /embed            (~286 ms at 4 CPUs, OPS-18)
+```
+
+The in-process tier is the original `QueryEmbeddingCache` and is unchanged. Redis is a
+second tier behind the same interface; a shared hit repopulates the local tier so a
+repeat on the same worker costs a dict lookup.
+
+**Key shape.** `eva:emb:{tenant_id}:{model_key}:{dimension}:{sha256(text)}`.
+
+`tenant_id` stays in the key even though a vector is a pure function of `(model, text)`
+and cross-tenant sharing would therefore be *technically* safe. It is refused on purpose:
+a shared hit would be observable evidence that another tenant asked the same question, and
+a support question can itself be sensitive. Every other part of the system treats
+cross-tenant inference as a defect — RLS is `FORCE`-enabled on the tenant tables — and a
+cache must not be the exception.
+
+`model_key` and `dimension` are in the key for the reason ARCHITECTURE 16.1 gives: a model
+change is a new vector space, and a hit across spaces would return a plausible vector that
+ranks nothing.
+
+**Budget is per tenant.** A single global LRU lets one heavy tenant evict every other
+tenant's entries, so every tenant's hit rate tends toward zero. Each tenant therefore has
+its own index (`eva:emb:{tenant}:__index`, a zset scored by write time) and its own entry
+cap. `EMBEDDING_QUERY_CACHE_PER_TENANT` (default 128) sets it.
+
+**Eviction reads names before trimming.** `zremrangebyrank` returns only a count, so the
+evicted keys must be read from the index *before* the trim, then deleted. Reading after the
+trim finds nothing and deletes nothing: the index reports the right size while the entries
+accumulate. That was a real defect in the first implementation, caught by
+`test_per_tenant_budget_evicts_only_that_tenant` and confirmed live (budget 5, 8 writes,
+index 5, all five entries still present after the fix).
+
+**Redis is an optimisation, never a dependency.** Every read and write is wrapped and
+degrades to a miss. The embed call sits on the customer turn's critical path; a side-car
+outage must cost latency, not availability. A failed *write* is also swallowed — the turn
+already has its vector.
+
+**Invalidation.** None is required on publish. Unlike the response cache (CONV-15), whose
+entries are derived from the knowledge set and must be dropped when it changes, a query
+vector is derived from the *question*. `controls.cache().invalidate_tenant()` has no
+counterpart here by design.
+
+**What it is worth.** With 71% of live questions unique, the ceiling is roughly 29% of
+turns skipping one embed. That is compute saved on a self-hosted, unmetered model — not
+provider spend. The response cache is the tier that saves money; this one saves CPU.

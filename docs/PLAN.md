@@ -4760,3 +4760,47 @@ new host resource, G3 ruling first); the query cache (marginal — in-process an
 the median (shared-host variance). The blocker for any model swap is that the golden set is
 at MRR 1.0 with no headroom to measure degradation — the same gap that blocked RAG-12.
 OPS-18 is **partially addressed, not closed**.
+
+
+---
+
+## 8.56 OPS-19 — the query cache, shared across workers (2026-12-10, code `9dadc0a`)
+
+The reconciliation left the query cache as the one lever that could be built without
+touching the model, and this is it. What changed, and what did not:
+
+**Changed.** The cache gained a second tier in Redis so every API worker sees the same
+entries. The in-process tier is unchanged and still first.
+
+**Not changed, deliberately.** `tenant_id` stays in the key. A vector is a pure function
+of `(model, text)`, so sharing across tenants would be technically safe and wrong: a hit
+would be evidence that another tenant asked the same question. The budget is per tenant
+rather than one global LRU, because a shared cap lets one heavy tenant evict everyone else
+and drives every tenant's hit rate toward zero. Vectors are float32 little-endian, 4 KiB
+for a 1024-dim entry; JSON would be ~4x larger for no benefit.
+
+**One defect of my own, found by the test rather than by review.** The first eviction read
+the per-tenant index *after* `zremrangebyrank` had trimmed it, so it found no evicted names
+and deleted nothing — the index reported the correct size while entries accumulated
+forever. Reading the names before trimming fixes it. The live check now confirms the
+invariant both ways: with a budget of 5 and 8 writes, the index holds 5 *and* all five
+entries still exist.
+
+**What it is worth, stated honestly.** 71% of live questions are unique, so the ceiling is
+~29% of turns skipping a ~286 ms embed (OPS-18's figure). That is compute on a
+self-hosted, unmetered model — not provider spend. The honest claim is "repeat questions
+cost no CPU", not "customers' bills fall". The response cache is the tier that touches
+money, and it carries the correctness risk (serving a stale answer after a publish) that
+this one does not: a query vector depends on the question, so **no invalidation is needed
+when the knowledge base changes**.
+
+**Evidence.** `tests/test_redis_query_cache.py` (10 tests: tenant isolation, model and
+dimension in the key, per-tenant budget, degradation on Redis failure, and the wiring —
+a shared hit must not call the embedder). Full suite 1247 passed / 3 skipped. Verified
+live on the running stack: round trip, tenant B missing tenant A's key, budget enforcement
+with live data behind every index entry, and a real widget turn writing
+`eva:emb:2af53776-…:bge-m3:1024:61c596ed…`.
+
+**Operational note, the same class as OPS-17.** The API image had to be rebuilt before the
+new module existed inside the container; a probe that imports a newly written module will
+report `ModuleNotFoundError` until that happens. Committed is not deployed.

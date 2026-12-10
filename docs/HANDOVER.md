@@ -188,3 +188,11 @@ PLAN §8.53) found all 120 rows done and their code present, but two rows not *u
 `/metrics` is unrouted (OPS-03) and the reranker is a seam, not a capability (RAG-06).
 Both are planned in **`docs/PLAN-METRICS-RERANK.md`** — OPS-16 and RAG-12, with the
 rulings each needs stated before any build.
+
+### OPS-19 — the query cache is shared across workers
+
+Committed `9dadc0a`. `docs/RETRIEVAL.md` §11 documents the two tiers, the tenant-scoped
+key, the per-tenant budget and the no-invalidation property; PLAN §8.56 records why it
+was built and what it is worth (compute, not money). Registry row `OPS-19`.
+Tunables: `EMBEDDING_QUERY_CACHE_PER_TENANT` (default 128),
+`EMBEDDING_QUERY_CACHE_SHARED=off`.
