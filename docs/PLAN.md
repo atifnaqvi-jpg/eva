@@ -4677,3 +4677,38 @@ rather than `os.cpu_count()`; the mutation (`target = os.cpu_count()`) fails it 
 and drives `_configure_threads` with a stand-in plus a real temp cgroup directory; the
 real process-wide count (`torch.get_num_threads() == 2`) is the container probe recorded
 in the row.
+
+**Verified numbers (operator-measured on the live stack 2026-12-10, post-rebuild).**
+These replace this loop's own pre-rebuild figures, which were taken against an image
+built 41 s *before* `ff056a5` and so described the old 8-thread code:
+
+* rerank, 20 pairs through `POST /rerank`: **1701 ms** (cold model load), **385 ms**,
+  **229 ms**.
+* `RemoteReranker(timeout=2.0)` over 20 texts → **SUCCESS**, 20 scores, first `0.0891`.
+  Was `ReadTimeout` — this is the blocker PLAN 8.52 named, now closed.
+* encoder (`POST /embed`): 1 query ×10 → **median 441 ms** (min 422, max 2139); 8 texts
+  ×5 → **median 1325 ms** (min 1280, max 1782); dim 1024.
+
+Two process corrections, now standing rules in `AGENTS.md`:
+
+1. **Committed is not deployed.** A service change is not done until the image is rebuilt
+   and the container recreated; measurements must be taken against the rebuilt image.
+   The OPS-17 image predated the commit by 41 s, so the container kept running the old
+   code until a rebuild. Any AFTER number reported without a rebuild describes the
+   previous build.
+2. **A thread/framework-config probe must import the app module first.** A bare
+   `docker compose exec -T embed python -c "import torch; print(torch.get_num_threads())"`
+   starts a fresh interpreter that never imports the service, so the module-level pin
+   never runs and it falsely reads 8. The correct probe imports the module:
+   `python -c "import sys; sys.path.insert(0,'/app'); import service, torch; print(torch.get_num_threads())"`
+   → 2.
+
+### OPS-18 — per-turn embedding latency (backlog, not started)
+
+After OPS-17 a single query embed is ~440 ms median, on the critical path of **every**
+turn, while the reranker is optional and off. That makes embedding latency the dominant
+per-turn cost now. Recorded as **OPS-18, backlog, not started**; options to evaluate are
+a smaller embedding model, more CPU for `embed`, a GPU, or leaning harder on the existing
+content-hash query-embedding cache. None is chosen or implemented here — the first three
+touch §20.1 capacity or add a resource and need a ruling under G3; the cache option is
+code-only. Do not start it in this turn.

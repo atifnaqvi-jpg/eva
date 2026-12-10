@@ -44,6 +44,22 @@ that touches deployment is not done until it has been exercised through Caddy:
     curl -s http://localhost/health          # caddy -> dashboard/static
     curl -s http://localhost/api/v1/...      # caddy -> api
 
+**Committed is not deployed.** A service-code change is not done until its image is
+rebuilt and the container recreated (`sudo docker compose build <svc> && sudo docker compose
+up -d <svc>`); a `git commit` alone leaves the old code running. Any BEFORE/AFTER number
+must be measured against the *rebuilt* image — the OPS-17 image was built 41 s before its
+commit, so the container kept running the old code and the loop's first AFTER numbers
+described the previous build. Check the image creation time (`docker compose images` /
+`docker inspect`) against the commit time before trusting a measurement.
+
+**A thread/framework-config probe must import the application module first.** A bare
+`python -c "import torch; print(torch.get_num_threads())"` exec'd into a container starts a
+fresh interpreter that never imports the service, so any module-level configuration (the
+OPS-17 thread pin, framework setup) never runs and the probe reports the default. Import
+the module: `python -c "import sys; sys.path.insert(0,'/app'); import service, torch;
+print(torch.get_num_threads())"`. Same rule for any assertion about process-wide config —
+if the test does not import the code that sets it, it proves nothing.
+
 Lessons that cost real debugging time:
 
 - **Never use `handle_path` for the API.** It strips the matched prefix, and the API
