@@ -19,6 +19,7 @@ plugged in.
 
 import os
 import uuid
+from uuid import UUID
 
 os.environ.setdefault("ARGON2_MEMORY_KIB", "32")
 os.environ.setdefault("ARGON2_TIME_COST", "1")
@@ -407,6 +408,27 @@ def test_usage_is_recorded_after_a_grounded_answer(
 
 
 # --- response cache --------------------------------------------------------
+#
+# The cache moved from an in-process dictionary to the shared Redis module (M8 /
+# WP-51, wired in WP-52). These tests keep their meaning — normalisation folds
+# trivial variants, different questions and tenants do not collide, a publish
+# clears the tenant — adapted to the new API (a CacheScope instead of a bare
+# (tenant, question) pair, purge_tenant instead of invalidate_tenant, a scope from
+# the turn's own context for the write). The suite has no Redis service, so
+# `conftest.fake_response_cache` points `controls.cache()` at an in-memory store.
+
+
+def _scope_ctx(tenant_id: UUID, bot_id: UUID, *, set_id=None, model: str = "m"):
+    """A context-shaped mapping for ``_cache_scope`` (the turn's own inputs)."""
+    return {
+        "bot_id": bot_id,
+        "name": "Acme",
+        "instructions": "Be brief.",
+        "confidence_threshold": 0.05,
+        "suggestion_settings": {},
+        "tenant_settings": {},
+        "active_knowledge_set_id": set_id,
+    }
 
 
 def test_cache_normalises_case_punctuation_and_whitespace() -> None:
@@ -416,54 +438,66 @@ def test_cache_normalises_case_punctuation_and_whitespace() -> None:
 
 def test_cache_does_not_merge_questions_that_differ_in_a_word() -> None:
     """Serving one answer for two questions is a correctness bug traded for a hit."""
-    cache = controls.ResponseCache()
-    tenant_id = uuid.uuid4()
-    cache.put(tenant_id, "how long is shipping", {"answer": "3-5 days"})
-    assert cache.get(tenant_id, "how much is shipping") is None
+    from app.conversation.service import _cache_scope
+
+    cache = controls.cache()
+    ctx = _scope_ctx(uuid.uuid4(), uuid.uuid4())
+    cache.put(_cache_scope(ctx, tenant_id=ctx["bot_id"], question="how long is shipping", model="m"),
+              {"answer": "3-5 days"})
+    assert cache.get(_cache_scope(ctx, tenant_id=ctx["bot_id"], question="how much is shipping", model="m")) is None
 
 
 def test_cache_is_tenant_scoped() -> None:
-    cache = controls.ResponseCache()
+    from app.conversation.service import _cache_scope
+
+    cache = controls.cache()
     a, b = uuid.uuid4(), uuid.uuid4()
-    cache.put(a, "how long is shipping", {"answer": "3-5 days"})
-    assert cache.get(b, "how long is shipping") is None
+    bot = uuid.uuid4()
+    cache.put(_cache_scope(_scope_ctx(a, bot), tenant_id=a, question="how long is shipping", model="m"),
+              {"answer": "3-5 days"})
+    assert cache.get(_cache_scope(_scope_ctx(b, bot), tenant_id=b, question="how long is shipping", model="m")) is None
 
 
 def test_cache_expires_and_evicts_oldest() -> None:
-    import time
+    """Adapted by decision: lifetime is Redis ``ex`` (jittered, clamped) and eviction
+    is the per-tenant index cap — both covered directly in tests/test_response_cache.py.
+    Here the property kept is that a write past the cap evicts the oldest entry."""
+    from app.conversation.response_cache import ResponseCache
+    from app.conversation.service import _cache_scope
+    from conftest import FakeResponseRedis
 
-    cache = controls.ResponseCache(ttl_seconds=0.01, max_entries=2)
-    tenant_id = uuid.uuid4()
-    cache.put(tenant_id, "q1", {"answer": "a"})
-    time.sleep(0.02)
-    assert cache.get(tenant_id, "q1") is None
-
-    cache = controls.ResponseCache(max_entries=2)
-    cache.put(tenant_id, "q1", {"answer": "a"})
-    cache.put(tenant_id, "q2", {"answer": "b"})
-    cache.put(tenant_id, "q3", {"answer": "c"})
-    assert cache.get(tenant_id, "q1") is None, "oldest entry should be evicted"
-    assert cache.get(tenant_id, "q3") is not None
+    cache = ResponseCache(None, client=FakeResponseRedis(), per_tenant_entries=2, global_entries=10)
+    tenant, bot = uuid.uuid4(), uuid.uuid4()
+    ctx = _scope_ctx(tenant, bot)
+    cache.put(_cache_scope(ctx, tenant_id=tenant, question="q1", model="m"), {"answer": "a"})
+    cache.put(_cache_scope(ctx, tenant_id=tenant, question="q2", model="m"), {"answer": "b"})
+    cache.put(_cache_scope(ctx, tenant_id=tenant, question="q3", model="m"), {"answer": "c"})
+    assert cache.get(_cache_scope(ctx, tenant_id=tenant, question="q1", model="m")) is None, "oldest evicted"
+    assert cache.get(_cache_scope(ctx, tenant_id=tenant, question="q3", model="m")) is not None
 
 
 def test_publish_invalidates_the_tenant_cache(client, tenant, published_bot) -> None:
     """A cached answer predates the new knowledge; serving it is a freshness bug."""
+    from app.conversation.service import _cache_scope
+
     cache = controls.cache()
     tenant_id = uuid.UUID(tenant["tenant_id"])
-    cache.put(tenant_id, "how long is shipping", {"answer": "2 days"})
+    bot_id = uuid.UUID(published_bot["bot_id"])
+    ctx = _scope_ctx(tenant_id, bot_id)
+    cache.put(_cache_scope(ctx, tenant_id=tenant_id, question="how long is shipping", model="m"),
+              {"answer": "2 days"})
 
     response = client.post(
         "/api/v1/knowledge/publish",
         json={"bot_id": published_bot["bot_id"], "version_id": published_bot["version_id"]},
     )
     assert response.status_code == 200, response.text
-    assert cache.get(tenant_id, "how long is shipping") is None
+    assert cache.get(_cache_scope(ctx, tenant_id=tenant_id, question="how long is shipping", model="m")) is None
 
 
 def test_cached_answer_is_reused_on_a_fresh_conversation(
     client, tenant, published_bot
 ) -> None:
-    controls.cache().clear()
     provider = FakeProvider(reply="Standard shipping takes 3-5 business days.")
 
     first = _start(client, published_bot["bot_id"])
@@ -494,7 +528,6 @@ def test_cached_answer_is_reused_on_a_fresh_conversation(
 
 def test_cache_is_not_used_when_history_exists(client, tenant, published_bot) -> None:
     """With history the same question may legitimately need a different answer."""
-    controls.cache().clear()
     provider = FakeProvider(reply="Standard shipping takes 3-5 business days.")
     conversation_id = _start(client, published_bot["bot_id"])
 
@@ -518,7 +551,8 @@ def test_cache_is_not_used_when_history_exists(client, tenant, published_bot) ->
 
 def test_degraded_answer_is_not_cached(client, tenant, published_bot) -> None:
     """Caching an outage message would keep serving it after recovery."""
-    controls.cache().clear()
+    from app.conversation.service import _cache_scope
+
     conversation_id = _start(client, published_bot["bot_id"])
     down = FakeProvider()
     down.fail = True
@@ -529,8 +563,12 @@ def test_degraded_answer_is_not_cached(client, tenant, published_bot) -> None:
         question="How long does standard shipping take?",
         provider=down,
     )
+    tenant_id = uuid.UUID(tenant["tenant_id"])
+    ctx = _scope_ctx(tenant_id, uuid.UUID(published_bot["bot_id"]))
+    from app.config import LLM_DEFAULT_MODEL
+
     assert controls.cache().get(
-        uuid.UUID(tenant["tenant_id"]), "How long does standard shipping take?"
+        _cache_scope(ctx, tenant_id=tenant_id, question="How long does standard shipping take?", model=LLM_DEFAULT_MODEL)
     ) is None
 
 

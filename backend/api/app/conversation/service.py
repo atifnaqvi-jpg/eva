@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from app.config import LLM_DEFAULT_MODEL
 from app.conversation import prompt as prompt_builder
 from app.handover import service as handover
 from app.conversation import controls
+from app.conversation.response_cache import CacheScope, policy_fingerprint
 from app.conversation import suggestions as suggestion_engine
 from app.conversation.llm import ChatMessage, LlmProvider
 from app.conversation.memory import load_history
@@ -179,6 +181,7 @@ def conversation_context(
             SELECT c.id AS conversation_id, c.status, c.visitor_session_id,
                    c.last_activity_at, b.id AS bot_id, b.name,
                    b.instructions, b.confidence_threshold, b.suggestion_settings,
+                   b.active_knowledge_set_id,
                    t.settings AS tenant_settings
               FROM conversations c
               JOIN bots b ON b.id = c.bot_id
@@ -189,6 +192,62 @@ def conversation_context(
         {"conversation_id": str(conversation_id), "tenant_id": str(tenant_id)},
     ).mappings().first()
     return dict(row) if row else {}
+
+
+# --- response cache helpers (M8 / §4.1, §4.3, §4.6) -------------------------
+
+_PII_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# A run that starts with a digit or plus and continues through digits, spaces,
+# dashes and brackets; flagged only if it holds 7+ digits. Deliberately generous —
+# a long order number also matches, and that only means the turn is not cached.
+_PII_PHONE_RUN = re.compile(r"\+?[\d][\d\s\-()]{5,}")
+
+
+def _has_personal_data(text: str | None) -> bool:
+    """True if ``text`` looks like it carries an email or a phone number (§4.6).
+
+    A pattern, not a guarantee (the brief says so): a name or an address is not
+    caught. Screening the answer as well as the question is the point — the answer
+    is what gets stored.
+    """
+    if not text:
+        return False
+    if _PII_EMAIL.search(text):
+        return True
+    for match in _PII_PHONE_RUN.finditer(text):
+        if sum(ch.isdigit() for ch in match.group()) >= 7:
+            return True
+    return False
+
+
+def _cache_scope(context: dict, *, tenant_id: UUID, question: str, model: str) -> CacheScope:
+    """The full identity of an answer (§4.1): tenant, bot, live set, fingerprint, model."""
+    return CacheScope(
+        tenant_id=tenant_id,
+        bot_id=context["bot_id"],
+        knowledge_set_id=context.get("active_knowledge_set_id"),
+        fingerprint=policy_fingerprint(
+            bot_name=context.get("name") or "",
+            bot_instructions=context.get("instructions") or "",
+            confidence_threshold=float(context.get("confidence_threshold") or 0.0),
+            suggestion_settings=context.get("suggestion_settings"),
+            tenant_settings=context.get("tenant_settings"),
+        ),
+        model=model,
+        question=question,
+    )
+
+
+def _first_choice_key(provider: LlmProvider) -> str | None:
+    """The first provider in a fallback chain, else the provider's own key (§4.6).
+
+    A ``FallbackChain`` carries a list; a single provider is its own first choice. No
+    new plumbing: the chain already holds its ordered providers.
+    """
+    chain = getattr(provider, "providers", None)
+    if chain:
+        return chain[0].key
+    return getattr(provider, "key", None)
 
 
 async def _follow_ups(
@@ -586,10 +645,23 @@ async def _turn_events(
         }
         return
 
-    # CONV-15. Only the first turn of a conversation is cacheable: with history
+    # CONV-15 / M8. Only the first turn of a conversation is cacheable: with history
     # present the same question can legitimately need a different answer (a
     # follow-up context), and serving a cached one would ignore what was just said.
-    cached = None if history else controls.cache().get(tenant_id, question)
+    #
+    # The lookup takes the full scope (§4.1) — tenant, bot, the knowledge set just
+    # retrieved against, the policy fingerprint and the model — so a publish, a
+    # settings change or a bot/model change makes an old entry unreachable even if a
+    # purge never ran. It runs through `asyncio.to_thread` (§4.7): the Redis call is
+    # blocking, and running it on the event loop would stall every other visitor, the
+    # OPS-14 defect. A Redis error is a miss, never a raised turn.
+    cached: dict | None = None
+    cache_scope: CacheScope | None = None
+    if not history and controls.cache().enabled:
+        cache_scope = _cache_scope(
+            context, tenant_id=tenant_id, question=question, model=chosen_model
+        )
+        cached = await asyncio.to_thread(controls.cache().get, cache_scope)
     if cached is not None:
         assistant_id = _insert_message(
             session,
@@ -784,19 +856,38 @@ async def _turn_events(
         model=chosen_model,
         outcome=controls.OUTCOME_SUCCESS,
     )
-    # Cache only a clean, grounded answer: caching a degraded one would keep
-    # serving the outage message after the provider recovered.
-    controls.cache().put(
-        tenant_id,
-        question,
-        {
-            "answer": answer,
-            "citations": citations,
-            "suggestions": follow_ups,
-            "confidence": round(result.best_score, 4),
-            "model": chosen_model,
-        },
-    )
+    # M8 / §4.6, §4.7. Cache only a clean, grounded answer that may be shared, and
+    # only after it is complete. The write runs off the event loop (`to_thread`) just
+    # as the lookup does, so a slow Redis cannot stall other visitors.
+    #
+    # Never store (§4.6), each blocking only the write and never the answer the
+    # visitor already has:
+    #   * the question or the answer carries an email or a phone number — the answer
+    #     is screened too because the answer is what gets stored;
+    #   * the answer came from a provider that is not the first in the chain, so a
+    #     fallback answer is not pinned for a day after the first choice recovers.
+    # Declines, handovers and degraded turns never reach this point; follow-up turns
+    # are excluded above (history present); a preview uses its own path and never
+    # calls this module.
+    first_choice = _first_choice_key(provider)
+    served_first = served_by is None or first_choice is None or served_by == first_choice
+    if (
+        cache_scope is not None
+        and served_first
+        and not _has_personal_data(question)
+        and not _has_personal_data(answer)
+    ):
+        await asyncio.to_thread(
+            controls.cache().put,
+            cache_scope,
+            {
+                "answer": answer,
+                "citations": citations,
+                "suggestions": follow_ups,
+                "confidence": round(result.best_score, 4),
+                "model": chosen_model,
+            },
+        )
     session.commit()
     yield EVENT_FINAL, {
         "message_id": str(assistant_id),

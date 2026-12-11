@@ -143,3 +143,12 @@ def erase_conversation(
     # tenant_session closes without committing, so without this the route answers 204
     # and the conversation is still there.
     session.commit()
+
+    # M8 / §4.10. An erasure must not leave a cached answer that may echo the erased
+    # visitor's question. Entries are not linked to a visitor, so the only safe action
+    # is a tenant-wide purge — coarse on purpose, and admin-only, so no stranger can
+    # use it to flush a tenant's cache. Redis failing here is not a failed erasure:
+    # the answer purge is best-effort, and the conversation itself is already gone.
+    from app.conversation import controls
+
+    controls.cache().purge_tenant(user.tenant_id)

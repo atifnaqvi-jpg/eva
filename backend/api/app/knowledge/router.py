@@ -328,7 +328,7 @@ def publish(
     # CONV-15: a cached answer was produced from the *old* knowledge. Keeping it
     # would serve pre-publish answers for up to the TTL, which is exactly the
     # freshness bug the tenant just paid to fix.
-    controls.cache().invalidate_tenant(user.tenant_id)
+    controls.cache().purge_tenant(user.tenant_id)
     return {
         "active_knowledge_set_id": str(set_id),
         "active_knowledge_version_ids": [str(v) for v in members],
@@ -402,7 +402,7 @@ def rollback(
         ip=client_ip(request),
     )
     session.commit()
-    controls.cache().invalidate_tenant(user.tenant_id)
+    controls.cache().purge_tenant(user.tenant_id)
     return {
         "active_knowledge_set_id": str(set_id),
         "active_knowledge_version_ids": [str(v) for v in members],

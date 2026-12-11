@@ -15,9 +15,12 @@ spend", but they fail at different timescales and that is why they are separate:
   the same normalised question within a tenant gets the same answer, so two
   visitors asking "how long is shipping?" do not get two different numbers.
 
-All three are in-process and process-local. That is the honest state for one `api`
-container; the seam for horizontal scale is these functions, and the note is in
-``PLAN 8.4.5`` rather than left to be discovered.
+All three answer "how much of this tenant's money can a stranger spend", but they
+differ in scope. **Rate limits** and **budgets** are counted in the memory of one
+`api` process; that is the honest state for a single container, and the seam for
+horizontal scale is these functions. The **response cache** is not process-local: it
+lives in Redis so every worker sees one entry and a publish can purge it everywhere
+(M8, ``response_cache.py``).
 
 **Fixed-window rate limiting, not sliding.** A fixed window admits up to 2x the
 limit across a boundary. For a support widget that is acceptable — the cost of the
@@ -28,8 +31,6 @@ trade is visible rather than accidental.
 
 from __future__ import annotations
 
-import hashlib
-import re
 import threading
 import time
 from collections import defaultdict
@@ -318,81 +319,68 @@ def record_provider_outcome(
 
 
 # --- response cache ----------------------------------------------------------
+#
+# The cache itself lives in ``response_cache.py`` (M8 / WP-51). This block keeps the
+# ``controls.cache()`` accessor the rest of the code calls, and gives it the shared
+# Redis instance built from the §4.8 environment switch. The in-process dictionary
+# that used to live here is gone: it was per worker, so a repeated question was a
+# miss on every worker but the one that answered it, and it could not be purged
+# across processes on a publish.
+#
+# Re-exported here because ``controls`` is the name every caller already imports;
+# ``normalise`` follows with it so a caller can ask how a question is keyed without
+# reaching into the cache module.
 
-CACHE_TTL_SECONDS = 300
-CACHE_MAX_ENTRIES = 512
+from app.conversation.response_cache import (  # noqa: E402 - grouped with the cache
+    CacheScope,
+    ResponseCache,
+    normalise,
+    policy_fingerprint,
+)
 
-_WHITESPACE = re.compile(r"\s+")
-_PUNCT = re.compile(r"[^\w\s]")
-
-
-def normalise(question: str) -> str:
-    """Fold case, punctuation and whitespace so trivial variants share an entry.
-
-    Deliberately *not* stemmed or synonym-expanded: two questions that differ in a
-    word may retrieve different chunks, and serving one answer for both would be a
-    correctness bug traded for a cache hit.
-    """
-    text = _PUNCT.sub(" ", question.lower())
-    return _WHITESPACE.sub(" ", text).strip()
-
-
-@dataclass
-class ResponseCache:
-    """Tenant-scoped, TTL'd, size-capped cache of answers.
-
-    Keyed by (tenant, normalised question) *and nothing else* — not by the visitor,
-    so two visitors asking the same thing share the answer, which is the point.
-    Conversation history is deliberately not part of the key; a cached answer is
-    only served for the first turn of a conversation (see the turn loop), where
-    there is no history to differentiate it.
-    """
-
-    ttl_seconds: float = CACHE_TTL_SECONDS
-    max_entries: int = CACHE_MAX_ENTRIES
-    _entries: dict[tuple[str, str], tuple[float, dict]] = field(
-        default_factory=dict, repr=False
-    )
-
-    @staticmethod
-    def key(tenant_id: UUID, question: str) -> tuple[str, str]:
-        digest = hashlib.sha256(normalise(question).encode()).hexdigest()
-        return (str(tenant_id), digest)
-
-    def get(self, tenant_id: UUID, question: str) -> dict | None:
-        entry = self._entries.get(self.key(tenant_id, question))
-        if entry is None:
-            return None
-        stored_at, payload = entry
-        if time.monotonic() - stored_at > self.ttl_seconds:
-            self._entries.pop(self.key(tenant_id, question), None)
-            return None
-        return payload
-
-    def put(self, tenant_id: UUID, question: str, payload: dict) -> None:
-        if len(self._entries) >= self.max_entries:
-            # Evict the oldest entry rather than clearing: a full flush would let a
-            # burst of distinct questions evict every hot entry at once.
-            oldest = min(self._entries, key=lambda k: self._entries[k][0])
-            self._entries.pop(oldest, None)
-        self._entries[self.key(tenant_id, question)] = (time.monotonic(), payload)
-
-    def invalidate_tenant(self, tenant_id: UUID) -> int:
-        """Drop a tenant's entries — called on knowledge publish."""
-        keys = [k for k in self._entries if k[0] == str(tenant_id)]
-        for key in keys:
-            self._entries.pop(key, None)
-        return len(keys)
-
-    def clear(self) -> None:
-        self._entries.clear()
-
-
-_cache = ResponseCache()
+_cache: ResponseCache | None = None
 
 
 def cache() -> ResponseCache:
+    """The process-wide shared response cache, built once (§4.8).
+
+    Built lazily so importing this module stays cheap and a test can swap the
+    instance without touching Redis. ``RESPONSE_CACHE_SHARED`` in its off forms
+    disables reads and writes without changing any other behaviour; the instance is
+    then enabled=False and every call is a miss.
+    """
+    global _cache
+    if _cache is None:
+        import os
+
+        from app.config import REDIS_URL
+
+        enabled = str(os.environ.get("RESPONSE_CACHE_SHARED", "on")).strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
+        ttl = int(os.environ.get("RESPONSE_CACHE_TTL_SECONDS", str(24 * 60 * 60)))
+        per_tenant = int(os.environ.get("RESPONSE_CACHE_PER_TENANT_ENTRIES", "256"))
+        global_entries = int(os.environ.get("RESPONSE_CACHE_GLOBAL_ENTRIES", "10000"))
+        _cache = ResponseCache(
+            REDIS_URL if enabled else None,
+            ttl_seconds=ttl,
+            per_tenant_entries=per_tenant,
+            global_entries=global_entries,
+        )
     return _cache
+
+
+def reset_cache() -> None:
+    """Drop the built instance so the next ``cache()`` reads the environment afresh.
+
+    For tests and for an operator who changes the switch on a running process; not
+    called on any turn path.
+    """
+    global _cache
+    _cache = None
 
 
 # --- task routing ------------------------------------------------------------

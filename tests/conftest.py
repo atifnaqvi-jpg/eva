@@ -100,6 +100,116 @@ if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
 
+class FakeResponseRedis:
+    """In-memory stand-in for the Redis commands the response cache issues.
+
+    The suite has no Redis service (M8 brief §7 WP-52), so the response cache is
+    pointed at this instead. Deliberately small: the cache's own logic is what the
+    tests exercise, and a fake that reimplemented Redis would make them assert the
+    fake. Mirrors the subset in ``tests/test_response_cache.py`` but lives here so an
+    autouse fixture can install it suite-wide.
+    """
+
+    def __init__(self) -> None:
+        self.store: dict[str, bytes] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
+        self.expires: dict[str, int] = {}
+
+    def get(self, key):
+        return self.store.get(key)
+
+    def set(self, key, value, ex=None):
+        self.store[key] = value
+        if ex is not None:
+            self.expires[key] = ex
+        return True
+
+    def delete(self, *keys):
+        n = 0
+        for k in keys:
+            k = k.decode() if isinstance(k, bytes) else k
+            n += 1 if self.store.pop(k, None) is not None else 0
+            self.expires.pop(k, None)
+            if self.zsets.pop(k, None) is not None:
+                n += 1
+        return n
+
+    def exists(self, key):
+        key = key.decode() if isinstance(key, bytes) else key
+        return 1 if key in self.store else 0
+
+    def zadd(self, key, mapping):
+        self.zsets.setdefault(key, {}).update(
+            {_as_str(k): v for k, v in mapping.items()}
+        )
+        return len(mapping)
+
+    def zrange(self, key, start, end):
+        items = sorted(self.zsets.get(key, {}).items(), key=lambda kv: kv[1])
+        if end == -1:
+            end = len(items) - 1
+        return [k.encode() for k, _ in items[start : end + 1]]
+
+    def zrem(self, key, member):
+        return 1 if self.zsets.get(key, {}).pop(_as_str(member), None) is not None else 0
+
+    def zcard(self, key):
+        return len(self.zsets.get(key, {}))
+
+    def pipeline(self):
+        return _FakeResponsePipeline(self)
+
+
+def _as_str(value):
+    return value.decode() if isinstance(value, bytes) else value
+
+
+class _FakeResponsePipeline:
+    def __init__(self, fake: FakeResponseRedis) -> None:
+        self.fake = fake
+        self.ops: list[tuple] = []
+
+    def _q(self, name, args, kwargs):
+        self.ops.append((name, args, kwargs))
+        return self
+
+    def set(self, *a, **kw):
+        return self._q("set", a, kw)
+
+    def zadd(self, *a, **kw):
+        return self._q("zadd", a, kw)
+
+    def zrem(self, *a):
+        return self._q("zrem", a, {})
+
+    def delete(self, *a):
+        return self._q("delete", a, {})
+
+    def execute(self):
+        return [getattr(self.fake, n)(*a, **kw) for n, a, kw in self.ops]
+
+
+@pytest.fixture(autouse=True)
+def fake_response_cache():
+    """Point the response cache at an in-memory store for every test.
+
+    The suite has no Redis service, and the turn loop now reads and writes a shared
+    cache, so without this a test that drives a turn would try to reach a real Redis.
+    Each test gets a fresh store; the process-wide instance is rebuilt around it and
+    restored afterwards so a test that swaps the accessor itself is unaffected.
+    """
+    from app.conversation import controls
+    from app.conversation.response_cache import ResponseCache
+
+    previous = controls._cache
+    controls._cache = ResponseCache(None, client=FakeResponseRedis())
+    try:
+        yield controls._cache
+    finally:
+        controls._cache = previous
+
+
+
 def seed_knowledge_set(conn, tenant_id, bot_id, version_ids) -> uuid.UUID:
     """Make ``bot_id`` serve ``version_ids`` (RAG-11).
 
