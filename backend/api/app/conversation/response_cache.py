@@ -187,32 +187,46 @@ class ResponseCache:
 
     # --- read / write ----------------------------------------------------
 
+    def lookup(self, scope: CacheScope) -> tuple[str, dict | None]:
+        """Read one entry, returning ``(outcome, entry)`` (§4.9).
+
+        ``outcome`` is ``hit``, ``miss`` or ``error`` so the caller can raise the
+        lookup counter and carry the result onto its log line and span. ``get`` is a
+        thin wrapper for callers that only want the entry.
+        """
+        if self._client is None or not normalise(scope.question):
+            return "miss", None
+        name = self.key(scope)
+        try:
+            payload = self._client.get(name)
+        except Exception:  # noqa: BLE001 - degrade to a miss
+            logger.debug("redis response cache GET failed", exc_info=True)
+            return "error", None
+        if payload is None:
+            return "miss", None
+        entry = _decode_entry(payload)
+        if entry is None:
+            self._delete_quietly(name, scope.tenant_id)
+            return "miss", None
+        return "hit", entry
+
     def get(self, scope: CacheScope) -> dict | None:
         """Return the stored payload, or ``None`` on a miss, an error or corruption.
 
         A corrupt or incomplete object is deleted so the next write replaces it; a
         Redis error is a miss, never an exception (§4.4, §4.7).
         """
-        if self._client is None or not normalise(scope.question):
-            return None
-        name = self.key(scope)
-        try:
-            payload = self._client.get(name)
-        except Exception:  # noqa: BLE001 - degrade to a miss
-            logger.debug("redis response cache GET failed", exc_info=True)
-            return None
-        if payload is None:
-            return None
-        entry = _decode_entry(payload)
-        if entry is None:
-            self._delete_quietly(name, scope.tenant_id)
-            return None
-        return entry
+        return self.lookup(scope)[1]
 
-    def put(self, scope: CacheScope, payload: dict) -> None:
-        """Store one answer under the full scope, enforcing sizes and caps (§4.4)."""
+    def put(self, scope: CacheScope, payload: dict) -> tuple[str, str]:
+        """Store one answer under the full scope, enforcing sizes and caps (§4.4).
+
+        Returns ``(result, reason)`` for the write counter (§4.9): ``stored`` with an
+        empty reason, ``skipped`` with ``too large``/``disabled``, or ``error`` after a
+        Redis failure. Never raises.
+        """
         if self._client is None or not normalise(scope.question):
-            return
+            return "skipped", "disabled"
         stored = {
             "answer": payload.get("answer"),
             "citations": payload.get("citations", []),
@@ -226,9 +240,9 @@ class ResponseCache:
             body = json.dumps(stored, separators=(",", ":"), default=str)
         except (TypeError, ValueError):
             logger.debug("response cache payload is not serialisable; skipping")
-            return
+            return "error", ""
         if len(body.encode()) > MAX_OBJECT_BYTES:
-            return
+            return "skipped", "too large"
         name = self.key(scope)
         tenant_index = _tenant_index(scope.tenant_id)
         ttl = _jittered_ttl(self.ttl_seconds)
@@ -240,10 +254,20 @@ class ResponseCache:
             pipe.execute()
         except Exception:  # noqa: BLE001 - a failed cache write is not a failed turn
             logger.debug("redis response cache SET failed", exc_info=True)
-            return
+            return "error", ""
         self._prune_expired(tenant_index)
         self._evict(tenant_index, self.per_tenant_entries)
         self._evict(_GLOBAL_INDEX, self.global_entries)
+        return "stored", ""
+
+    def index_size(self) -> int:
+        """The global index's cardinality — the upper-bound entry gauge (§4.4 rule 5)."""
+        if self._client is None:
+            return 0
+        try:
+            return int(self._client.zcard(_GLOBAL_INDEX))
+        except Exception:  # noqa: BLE001 - a scrape must not fail on the cache
+            return 0
 
     def purge_tenant(self, tenant_id: UUID) -> int:
         """Drop every entry and index name of one tenant, and nothing of another.

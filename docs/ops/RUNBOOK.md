@@ -244,6 +244,54 @@ is why the report is the evidence and the log line names the variable that is mi
 * Refusals are not audited and alert mail is not logged anywhere durable; the arq job
   result is the record, and it is overwritten each run.
 
+## Response cache (M8 — CONV-16 / OPS-20)
+
+The shared exact response cache stores a whole answer for the first turn of a conversation
+so a repeat question skips retrieval and the provider call. It is exact-match only; there is
+no semantic or similarity matching. Full contract: `docs/RETRIEVAL.md` §12.
+
+**Off switch.** Unset `RESPONSE_CACHE_SHARED` (on by default) or set it to `off`, `0`,
+`false` or `no`, then recreate `api`. With it off there is no read and no write and the turn
+is unchanged. Tunables: `RESPONSE_CACHE_TTL_SECONDS` (default 86400, clamped 60 s–7 d),
+`RESPONSE_CACHE_PER_TENANT_ENTRIES` (256), `RESPONSE_CACHE_GLOBAL_ENTRIES` (10000).
+
+**What a Redis failure looks like.** Nothing user-visible. A Redis error on lookup is a
+**miss** (the visitor gets a freshly generated grounded answer); a failed write is
+swallowed. The counter `eva_response_cache_lookups_total{result="error"}` rises while hits
+fall to zero. This is by design: a side-car outage costs speed, never availability.
+
+**Where entries live, and what they are.** In Redis, under `eva:rc:…`, on the VM only.
+They are **not in a backup** (Redis is not part of the backup set), and they expire within
+about a day. Redis writes periodic RDB/AOF snapshots to its own container disk, so a copy of
+an entry can persist there until the next snapshot — that is a known consequence of the
+Redis configuration, recorded here rather than changed. A cached entry holds the answer,
+citations and suggestions, and a sha256 of the question — never the question text, never a
+visitor id.
+
+**A publish or an admin erasure clears a tenant's entries** (and a rollback too). The
+routes call `purge_tenant` after they commit, so memory is reclaimed for every worker. A
+knowledge-set or settings change also makes old entries *unreachable* even if the purge did
+not run, because the key changes.
+
+**Purge one tenant by hand** when a bad answer is reported and you cannot wait for the
+routes. Run against the Redis container; `$TENANT` is the tenant UUID:
+
+```bash
+# Every entry and both index names for one tenant, nothing of another:
+sudo -n docker compose exec -T redis redis-cli --scan --pattern "eva:rc:*:$TENANT:*" \
+  | while read k; do redis-cli DEL "$k" >/dev/null; done
+# Remove the tenant's names from the global index *before* dropping the tenant index,
+# so the gauge does not over-count dangling names:
+sudo -n docker compose exec -T redis redis-cli ZREM "eva:rc:__idx:__all" \
+  $(sudo -n docker compose exec -T redis redis-cli ZRANGE "eva:rc:__idx:$TENANT" 0 -1) 2>/dev/null
+sudo -n docker compose exec -T redis redis-cli DEL "eva:rc:__idx:$TENANT" >/dev/null
+```
+
+The first line removes the entries; the second removes their names from the global index
+while the tenant index can still be read; the third drops the tenant index. This mirrors
+`ResponseCache.purge_tenant` — it is coarse on purpose, and it never touches another
+tenant's keys because `$TENANT` is in every pattern.
+
 ## What is still the operator's
 
 | Item | Why it cannot be automated here |

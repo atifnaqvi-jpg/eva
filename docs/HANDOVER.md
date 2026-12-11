@@ -196,3 +196,12 @@ key, the per-tenant budget and the no-invalidation property; PLAN §8.56 records
 was built and what it is worth (compute, not money). Registry row `OPS-19`.
 Tunables: `EMBEDDING_QUERY_CACHE_PER_TENANT` (default 128),
 `EMBEDDING_QUERY_CACHE_SHARED=off`.
+
+### M8 — the response cache (WP-51 to WP-53)
+
+The shared exact response cache reuses a whole turn's answer for an identical question,
+scoped by tenant, bot, knowledge set, policy fingerprint and model, with a 24-hour lifetime.
+`docs/RETRIEVAL.md` §12 is the contract; PLAN §8.57 records the proofs and metrics; the four
+registry rows are CONV-16, CONV-17, SEC-17 and OPS-20. Off switch
+`RESPONSE_CACHE_SHARED=off`. The semantic (reworded-question) alternative is design-only in
+`docs/SEMANTIC-CACHE-DESIGN.md` and is not built.

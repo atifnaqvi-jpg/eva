@@ -279,9 +279,32 @@ def test_a_declined_turn_is_marked_and_asks_no_provider(
     assert [span for span in spans if span.name == "llm.stream"] == []
     assert any(name == "final" for name, _ in events)
 
+# --- §4.9 the cache outcome reaches the turn span ----------------------------
+
+
+def test_the_turn_span_carries_cache_result_and_lookup_ms(
+    client, published_bot, tenant, spans
+) -> None:
+    """§4.9: the retrieval span records hit/miss/bypass and the lookup's duration.
+
+    The attributes ride the ``conversation.turn`` span (the retrieval span is the
+    retrieval call, not the cache lookup that precedes it). A miss is what a first
+    turn is; the value and the duration must both be present.
+    """
+    conversation_id = _start(client, published_bot["bot_id"])
+    _turn(
+        published_bot, tenant_id=tenant["tenant_id"], conversation_id=conversation_id,
+        question="How long does standard shipping take?", provider=FakeProvider(),
+    )
+
+    turn = _by_name(spans, "conversation.turn")
+    assert turn.attributes["cache.result"] == "miss"
+    assert turn.attributes["cache.lookup_ms"] >= 0.0
+
+
+
 
 # --- per-provider errors -----------------------------------------------------
-
 
 class _Boom:
     def __init__(self, key: str) -> None:

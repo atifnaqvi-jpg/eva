@@ -101,6 +101,49 @@ Lessons that cost real debugging time:
   RAG-08 / HALT-04 (which reranker — self-hosted needs ~1-2 GiB, hosted sends tenant
   text to a third party).
 
+## Loop state (updated 2026-12-11, M8 / WP-53) — the response cache's proofs, and why the key is the guard
+
+**WP-53 is done.** Registry rows CONV-16, CONV-17, SEC-17, OPS-20 (new milestone **M8**).
+Backend **1319 passed / 3 skipped**, eval gate 6 passed. `tests/test_response_cache_isolation.py`
+(8 tests, SEC-17), `tests/test_response_cache_metrics.py` (11 tests, OPS-20), and one span
+test added to `tests/test_tracing.py`. Source: `conversation/service.py` (counters + log +
+span at the lookup and the write, plus `bypass`), `observability/metrics.py` (cache
+counters, `_cache_entry_gauge`, `cache_families`), `observability/logs.py` (closed-vocabulary
+cache fields). `response_cache.py` changed shape earlier in the session (`lookup` returns
+`(outcome, entry)`, `put` returns an outcome, `index_size()`); those are WP-51/52 surfaces
+that WP-53's metrics depend on. **No schema change, no migration, no new dependency, no
+`compose.yaml` change.**
+
+**The finding worth keeping: correctness rests on the key, not the purge.** SEC-17 proves
+isolation and freshness **with the purge out of the way** — it changes the knowledge set,
+the bot instructions, the confidence threshold and the model **directly in the database**,
+calls no purge, and asserts the next turn misses and regenerates. A purge is a memory
+action; if correctness depended on it a failed purge (or a publish racing an in-flight write)
+would serve a stale answer after the tenant paid to fix it. The publish-purges test exists
+too, but it is the memory half.
+
+**The tenant-isolation test is the one that matters.** Two registered tenants, the same
+question, the same published body, through the real HTTP turn loop: the second must miss and
+generate. Mutation — dropping `tenant_id` from `ResponseCache.key` — turns that test red and
+nothing else. That is the shape a real guard has; a test that stays green under the mutation
+would be the §8.28 "cannot fail" defect.
+
+**Counters are per process and carry no tenant label.** `lookups_total{result}`
+(hit/miss/bypass/error), `writes_total{result,reason}` (stored/skipped: personal data,
+fallback provider, too large, disabled; error), gauge `response_cache_entries` reads the
+shared Redis index so it is correct under any worker count and an upper bound on live
+entries. Each turn's log line and `conversation.turn` span carry `cache.result` and
+`cache.lookup_ms`; question text is never bound (OPS-01's rule).
+
+**Four mutations, four red, four restored**: lookup counter (3 red), write counter (3),
+gauge→0 (1), span attribute (1). None stayed green.
+
+**Not claimed**: no dashboard screen (decision 8 keeps the switch at env level); the hit
+rate is a metric, not a stored per-turn marker (that would be a schema change); the semantic
+layer is design-only (`docs/SEMANTIC-CACHE-DESIGN.md`, §12 copied as written). Runbook
+section and hand-purge commands added to `docs/ops/RUNBOOK.md`.
+
+
 ## Loop state (updated 2026-11-20, M6 / WP-50) — OPS-15, item 11 and the five routes it did not name
 
 **OPS-15 is done.** Registry row `backlog` → `done`. Reasoning in PLAN §8.52.

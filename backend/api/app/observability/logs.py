@@ -66,7 +66,15 @@ from typing import Any
 
 # The closed vocabulary of context fields. An unknown key is ignored rather than
 # written: a log line whose shape depends on its caller cannot be indexed.
-_FIELDS = ("request_id", "tenant_id", "conversation_id")
+_FIELDS = (
+    "request_id",
+    "tenant_id",
+    "conversation_id",
+    # M8 / §4.9: the response cache's outcome for the turn and the lookup's duration.
+    # Bound once per turn beside the ids above; metadata only, never the question text.
+    "cache_result",
+    "cache_lookup_ms",
+)
 
 _context: contextvars.ContextVar[MutableMapping[str, str | None] | None] = (
     contextvars.ContextVar("eva_log_context", default=None)

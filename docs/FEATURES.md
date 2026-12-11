@@ -216,6 +216,22 @@ not retroactively edited (their history is fixed). Rulings: `docs/RULINGS-OPS16-
 
 ---
 
+## M8 — Response cache
+
+Rows added 2026-12-11 (WP-53) from `docs/RESPONSE-CACHE-BRIEF.md` (revision 2, operator
+approved 2026-12-11). M0–M7 rows above are not retroactively edited. This milestone
+reuses CONV-15's seam (`app/conversation/response_cache.py`) and makes it a shared,
+Redis-backed, exact-match cache; the semantic layer is design-only (§12 of the brief).
+
+| ID | Feature | Source | Milestone | Status |
+|---|---|---|---|---|
+| CONV-16 | Shared exact response cache in Redis, scoped by tenant, bot, knowledge set, policy fingerprint and model; 24-hour lifetime; capped per tenant and overall | §4.1–4.4, §4.7, §4.10; brief rev 2 | M8 | **done** (WP-51, WP-52, WP-53) — `app/conversation/response_cache.py` (`ResponseCache`, `CacheScope`, `keys`); keys embed tenant/bot/set/fingerprint/model + a sha256 of the normalised question; lifetimes clamped 60 s–7 d (default 86400); per-tenant (256) and global (10000) caps enforced by sorted-set indexes; eviction never crosses a tenant; corrupt or oversize objects delete-and-miss; a raising client is a miss/no-op. Wired into the turn loop at `conversation/service.py` (first turn only; history bypasses), `asyncio.to_thread` + 150 ms timeouts. Publish/rollback/admin-erasure call `purge_tenant`. `tests/test_response_cache.py` (WP-51) and `tests/test_response_cache_turn.py` (WP-52). |
+| CONV-17 | Stricter question normalisation and the never-store rules | §4.2, §4.6; brief rev 2 | M8 | **done** (WP-51, WP-52) — `normalise()` folds case, whitespace and trailing `?` but keeps `$30`/`30%`, `3.5 mm`/`35 mm`, `C++`/`C#` and `refund`/`return` distinct (no stemming/synonyms); scope folds case+trailing punctuation only. Never stored: a question or an answer containing an email or a phone number, a fallback-provider answer, an object over 16 KiB, and a declined/handover/degraded turn. `tests/test_response_cache.py`, `tests/test_response_cache_turn.py`. |
+| SEC-17 | Isolation and freshness proof suite | §4.10, §4.11; brief rev 2 | M8 | **done** (WP-53) — `tests/test_response_cache_isolation.py` (8 tests): two tenants on the same question hold separate entries and the second generates fresh; two bots in one tenant never share an answer; **freshness with the purge out of the way** — a DB-direct change of the knowledge set, the bot instructions, the confidence threshold or the model makes the old entry unreachable by key, so a failed purge cannot serve a stale answer; publish purges the tenant's Redis entries; a Redis failure on lookup still yields a grounded answer. Mutations checked: dropping `tenant_id` from the key → tenant-isolation test red, restored. |
+| OPS-20 | Cache metrics, off switch and runbook note | §4.8, §4.9; brief rev 2 | M8 | **done** (WP-53) — counters `eva_response_cache_lookups_total{result}` (hit/miss/bypass/error) and `eva_response_cache_writes_total{result,reason}` (stored/skipped: personal data, fallback provider, too large, disabled; error); gauge `eva_response_cache_entries` reads the shared index (upper bound, correct under any worker count); no tenant label. Each turn's structured log and its `conversation.turn` span carry `cache.result` and `cache.lookup_ms`; question text never bound. Off switch `RESPONSE_CACHE_SHARED=off`. `tests/test_response_cache_metrics.py` (11 tests) + one span test in `tests/test_tracing.py`. Mutations checked: drop lookup counter → 3 red; drop write counter → 3 red; gauge returns 0 → 1 red; span attr → 1 red; all restored. Runbook section added. |
+
+---
+
 ## Notes on provenance
 
 - `R1–R45` are frozen (blueprint §2.1). No row introduces scope beyond those and the

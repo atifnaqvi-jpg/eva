@@ -51,6 +51,7 @@ from app.retrieval import rerank
 from app.retrieval.embedding import EmbeddingProvider
 from app.retrieval.priority import source_weights
 from app.observability import logs as obs_logs
+from app.observability import metrics as obs_metrics
 from app.observability import tracing
 from app.security import injection
 
@@ -661,7 +662,25 @@ async def _turn_events(
         cache_scope = _cache_scope(
             context, tenant_id=tenant_id, question=question, model=chosen_model
         )
-        cached = await asyncio.to_thread(controls.cache().get, cache_scope)
+        # §4.9. Time the lookup, record its outcome on the counter, the turn's log line
+        # and the conversation span. A turn that never reaches this block (history, or
+        # the switch off) is bound as `bypass` in the else branch; question text is
+        # never bound, as today.
+        started = time.perf_counter()
+        cache_result, cached = await asyncio.to_thread(
+            controls.cache().lookup, cache_scope
+        )
+        cache_lookup_ms = round((time.perf_counter() - started) * 1000, 3)
+        obs_metrics.counters().record_cache_lookup(cache_result)
+        obs_logs.bind(cache_result=cache_result, cache_lookup_ms=cache_lookup_ms)
+        span = tracing._active.get()
+        if span is not None:
+            tracing.set_attributes(
+                span, **{"cache.result": cache_result, "cache.lookup_ms": cache_lookup_ms}
+            )
+    else:
+        obs_logs.bind(cache_result="bypass")
+        obs_metrics.counters().record_cache_lookup("bypass")
     if cached is not None:
         assistant_id = _insert_message(
             session,
@@ -871,13 +890,14 @@ async def _turn_events(
     # calls this module.
     first_choice = _first_choice_key(provider)
     served_first = served_by is None or first_choice is None or served_by == first_choice
-    if (
-        cache_scope is not None
-        and served_first
-        and not _has_personal_data(question)
-        and not _has_personal_data(answer)
-    ):
-        await asyncio.to_thread(
+    if cache_scope is None:
+        write_result, write_reason = "skipped", "disabled"
+    elif not served_first:
+        write_result, write_reason = "skipped", "fallback provider"
+    elif _has_personal_data(question) or _has_personal_data(answer):
+        write_result, write_reason = "skipped", "personal data"
+    else:
+        write_result, write_reason = await asyncio.to_thread(
             controls.cache().put,
             cache_scope,
             {
@@ -888,6 +908,7 @@ async def _turn_events(
                 "model": chosen_model,
             },
         )
+    obs_metrics.counters().record_cache_write(write_result, write_reason)
     session.commit()
     yield EVENT_FINAL, {
         "message_id": str(assistant_id),

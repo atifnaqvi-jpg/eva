@@ -4804,3 +4804,64 @@ with live data behind every index entry, and a real widget turn writing
 **Operational note, the same class as OPS-17.** The API image had to be rebuilt before the
 new module existed inside the container; a probe that imports a newly written module will
 report `ModuleNotFoundError` until that happens. Committed is not deployed.
+
+## 8.57 WP-53 / M8 — the response cache's proofs, metrics and documents (2026-12-11)
+
+The final package of the response-cache brief (`docs/RESPONSE-CACHE-BRIEF.md` revision 2,
+operator-approved 2026-12-11). WP-51 built the module, WP-52 wired the turn; this package
+supplies the evidence that the wiring is safe (SEC-17), the observability that lets an
+operator see it working (OPS-20), and the documents.
+
+**The decision this package makes, recorded as the brief's §2 rulings.** The cache is
+exact-match only: two questions share an entry only when their normalised text is byte-
+identical. It never performs similarity matching, retrieval caching, or any form of
+semantic reuse. The reason is the brief's §12: a similarity score cannot tell "how do I
+reset my password" from "how do I reset my password without access to my email", and a
+semantic hit would bypass the confidence check that is EVA's main control against an
+unsupported answer. A semantic layer is design-only and is copied into
+`docs/SEMANTIC-CACHE-DESIGN.md` as-written, marked not to be built.
+
+**Isolation rests on the key, not on the purge (the finding worth keeping).** Every entry
+name embeds the tenant, bot, live knowledge set, policy fingerprint and model, plus a
+sha256 of the normalised question. A change to any one of those makes the old entry
+*unreachable by key*. SEC-17 proves this **with the purge out of the way**: it changes the
+knowledge set, the bot instructions, the confidence threshold and the model **directly in
+the database** and asserts the next turn is a miss and a freshly generated answer — there
+is no purge call between the two turns. This is deliberate. A purge is a memory action; if
+correctness depended on it, a purge that failed (or a publish racing an in-flight write)
+would serve a stale answer after the tenant paid to fix it. The purge is still tested
+(publish clears the tenant's Redis entries) but it is the memory half, not the safety half.
+
+**Two tenants, the identical question, generated twice.** The most important isolation
+test drives two registered tenants through the real HTTP turn loop with the same question
+and the same published body. The second tenant must miss and generate; a shared key would
+make it a hit and hide the leak. The assertion then reads the store's key cardinality: each
+tenant holds exactly one entry and neither key contains the other tenant's id. Mutation:
+dropping `tenant_id` from `ResponseCache.key` turns that test red and nothing else, which
+is the shape a real guard has.
+
+**The counters are per process and carry no tenant label (§4.9).** `cache_lookups_total`
+labels `hit|miss|bypass|error`; `cache_writes_total` labels `stored|skipped` with a reason
+(`personal data`, `fallback provider`, `too large`, `disabled`). The gauge
+`response_cache_entries` reads the shared Redis index, so it is an upper bound on live
+entries and correct under any worker count — a per-process gauge would halve under
+`--workers 2`. No tenant label: a per-tenant family would grow the scrape with the tenant
+count and put a tenant id in a metric. Each turn's log line and its `conversation.turn`
+span carry `cache.result` and `cache.lookup_ms`; the question text is never bound, as
+OPS-01 established.
+
+**Four mutations, all red, all restored.** Dropping the lookup counter → 3 tests red;
+dropping the write counter → 3 red; the gauge returning a constant 0 → 1 red; the span
+attribute blanked → 1 red. A mutation that leaves the suite green is recorded rather than
+papered over (AGENTS.md's rule); none did here.
+
+**Not claimed.** No dashboard screen (decision 8 keeps the switch at the environment
+level); the hit rate is a metric, not a stored per-turn marker (a marker would be a schema
+change); and the cache saves provider spend only on exact repeats, which the counters now
+make measurable but which this package does not itself measure against live traffic. The
+semantic layer is not built.
+
+**Evidence.** `tests/test_response_cache_isolation.py` (8 tests, SEC-17),
+`tests/test_response_cache_metrics.py` (11 tests, OPS-20) and one span test in
+`tests/test_tracing.py`. Full suite 1319 passed / 3 skipped; eval gate 6 passed. No schema
+change, no migration, no new dependency, no `compose.yaml` change.

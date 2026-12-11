@@ -238,12 +238,26 @@ class Counters:
     streams_started: int = 0
     streams_completed: int = 0
     streams_aborted: int = 0
+    # M8 / §4.9. Lookups by ``result`` (hit|miss|bypass|error) and writes by
+    # (``result``, ``reason``) where result is stored|skipped|error. Both are
+    # per-process, like the HTTP/SSE counters above, and carry no tenant label.
+    cache_lookups: dict[str, int] = field(default_factory=dict, repr=False)
+    cache_writes: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def record_request(self, route: str, method: str, status: int) -> None:
         with self._lock:
             key = (route, method, str(status))
             self.requests[key] = self.requests.get(key, 0) + 1
+
+    def record_cache_lookup(self, result: str) -> None:
+        with self._lock:
+            self.cache_lookups[result] = self.cache_lookups.get(result, 0) + 1
+
+    def record_cache_write(self, result: str, reason: str = "") -> None:
+        with self._lock:
+            key = (result, reason)
+            self.cache_writes[key] = self.cache_writes.get(key, 0) + 1
 
     def stream_started(self) -> None:
         with self._lock:
@@ -269,6 +283,8 @@ class Counters:
             self.streams_started = 0
             self.streams_completed = 0
             self.streams_aborted = 0
+            self.cache_lookups.clear()
+            self.cache_writes.clear()
 
 
 _counters = Counters()
@@ -645,9 +661,75 @@ def counter_families() -> list[Family]:
     return families
 
 
+def _cache_entry_gauge() -> Family:
+    """Indexed response-cache entries — an upper bound on live entries (§4.4 rule 5).
+
+    Read from the shared Redis index, not a per-process count: the cache lives in
+    Redis and every worker sees the same gauge, so unlike the counters above this one
+    is correct under any worker count. Unreachable Redis emits no sample rather than
+    0 — "no cached entries" and "cannot see the cache" must not look the same.
+    """
+    from app.conversation import controls
+
+    cache = controls.cache()
+    if not cache.enabled:
+        return Family(
+            "eva_response_cache_entries",
+            "gauge",
+            "indexed response-cache entries (upper bound on live entries)",
+            (),
+        )
+    return Family(
+        "eva_response_cache_entries",
+        "gauge",
+        "indexed response-cache entries (upper bound on live entries; expired"
+        " entries are pruned lazily on the next write or purge for the tenant)",
+        (Sample({}, cache.index_size()),),
+    )
+
+
+def cache_families() -> list[Family]:
+    """The response cache's own counters and gauge (§4.9). No tenant label on any."""
+    lookups, writes = cache_snapshot()
+    families = [
+        Family(
+            "eva_response_cache_lookups_total",
+            "counter",
+            "response-cache lookups in this API process, by result",
+            tuple(
+                Sample({"result": result}, count)
+                for result, count in lookups.items()
+            ),
+        ),
+        Family(
+            "eva_response_cache_writes_total",
+            "counter",
+            "response-cache writes in this API process, by result and (for skipped)"
+            " reason",
+            tuple(
+                Sample({"result": result, "reason": reason}, count)
+                for (result, reason), count in writes.items()
+            ),
+        ),
+    ]
+    return families
+
+
+def cache_snapshot() -> tuple[dict[str, int], dict[tuple[str, str], int]]:
+    """A consistent read of the cache counters, under the counter's own lock."""
+    with counters()._lock:  # noqa: SLF001 - the lock is this object's own invariant
+        return dict(counters().cache_lookups), dict(counters().cache_writes)
+
+
 def collect() -> list[Family]:
     """The whole scrape: platform families plus every tenant's store-derived ones."""
-    families = [*counter_families(), _queue_depth_family(), _pool_family()]
+    families = [
+        *counter_families(),
+        *cache_families(),
+        _cache_entry_gauge(),
+        _queue_depth_family(),
+        _pool_family(),
+    ]
     for tenant_id in _active_tenant_ids():
         with db_session.tenant_session(tenant_id) as session:
             families.extend(tenant_families(session, UUID(tenant_id)))

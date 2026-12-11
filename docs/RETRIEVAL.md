@@ -294,3 +294,52 @@ counterpart here by design.
 **What it is worth.** With 71% of live questions unique, the ceiling is roughly 29% of
 turns skipping one embed. That is compute saved on a self-hosted, unmetered model — not
 provider spend. The response cache is the tier that saves money; this one saves CPU.
+
+## 12. The response cache (CONV-16, brief §4)
+
+The query cache above skips an *embedding*; the response cache skips the whole turn —
+retrieval and the provider call — when the same question is asked again and the answer can
+still be trusted. It is exact-match only: two questions share an entry only when their
+normalised text is identical. No similarity matching, no retrieval cache, no semantic reuse.
+
+**What is stored.** The rendered answer, its citations and its suggestions, never the
+visitor's question text (only a sha256 of it) and never any visitor identifier, session id,
+page address or contact detail. An entry holds nothing that a publish would make false and
+nothing a visitor would recognise as theirs.
+
+**The key is the correctness mechanism.** An entry name is
+
+```
+eva:rc:{version}:{tenant}:{bot}:{knowledge_set}:{fingerprint}:{model}:{sha256(normalised question)}
+```
+
+Changing the tenant, the bot, the active knowledge set, the policy fingerprint (bot name,
+instructions, confidence threshold, suggestion settings, tenant settings, or
+`ANSWER_CONTEXT_VERSION`) or the model produces a **different key**, so the old entry is
+unreachable — *with or without* a purge. The purge (publish, rollback, admin erasure) is a
+memory action; correctness never depends on it.
+
+**Normalisation is deliberately narrow.** Case, whitespace and a trailing `?` fold to one
+key. `$30` and `30%`, `3.5 mm` and `35 mm`, `C++` and `C#`, and `refund` and `return` never
+do — no stemming, no synonyms. A question that folds wrongly would answer the wrong thing.
+
+**Never stored.** A question or an answer containing an email or a phone number; an answer
+from the fallback provider; an object over 16 KiB; a declined, handover or degraded turn.
+These are the cases where a cached answer would be either personal data or a degradation
+frozen in place.
+
+**Lifetime and caps.** Entries live `RESPONSE_CACHE_TTL_SECONDS` (default 86400, clamped
+60 s–7 d). Each tenant holds at most `RESPONSE_CACHE_PER_TENANT_ENTRIES` (256) and the whole
+instance at most `RESPONSE_CACHE_GLOBAL_ENTRIES` (10000); eviction never crosses a tenant.
+
+**Failure is a miss.** A Redis error on lookup or write costs a hit, never the turn: the
+visitor still gets a normal grounded answer. The switch `RESPONSE_CACHE_SHARED=off` disables
+all reads and writes and leaves the turn unchanged.
+
+**Observability.** `eva_response_cache_lookups_total{result}` (hit/miss/bypass/error) and
+`eva_response_cache_writes_total{result,reason}`; gauge `eva_response_cache_entries`. Each
+turn's log line and `conversation.turn` span carry `cache.result` and `cache.lookup_ms`. No
+tenant label on any metric; the question text is never logged.
+
+The semantic alternative — reusing an answer for a *reworded* question — is design-only and
+lives in `docs/SEMANTIC-CACHE-DESIGN.md`, marked not to be built.
