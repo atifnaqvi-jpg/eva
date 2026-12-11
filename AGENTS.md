@@ -143,6 +143,10 @@ rate is a metric, not a stored per-turn marker (that would be a schema change); 
 layer is design-only (`docs/SEMANTIC-CACHE-DESIGN.md`, §12 copied as written). Runbook
 section and hand-purge commands added to `docs/ops/RUNBOOK.md`.
 
+**CI: run 48900767098 on `f3c93cd` is green on all three jobs** — `test`, `security` and
+`widget-browser`. Full suite 1319 passed / 3 skipped, eval gate 6 passed, measured in this
+session before the commit.
+
 
 ## Loop state (updated 2026-11-20, M6 / WP-50) — OPS-15, item 11 and the five routes it did not name
 
