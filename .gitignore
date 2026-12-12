@@ -15,3 +15,6 @@ backend/api/widget/dist/
 dashboard/.next/
 dashboard/next-env.d.ts
 dashboard/tsconfig.tsbuildinfo
+
+# Agent working memory (OpenHands writes its own notes here; not product source).
+.openhands/

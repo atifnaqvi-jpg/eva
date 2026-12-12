@@ -277,18 +277,31 @@ not run, because the key changes.
 routes. Run against the Redis container; `$TENANT` is the tenant UUID:
 
 ```bash
-# Every entry and both index names for one tenant, nothing of another:
-sudo -n docker compose exec -T redis redis-cli --scan --pattern "eva:rc:*:$TENANT:*" \
-  | while read k; do redis-cli DEL "$k" >/dev/null; done
-# Remove the tenant's names from the global index *before* dropping the tenant index,
-# so the gauge does not over-count dangling names:
-sudo -n docker compose exec -T redis redis-cli ZREM "eva:rc:__idx:__all" \
-  $(sudo -n docker compose exec -T redis redis-cli ZRANGE "eva:rc:__idx:$TENANT" 0 -1) 2>/dev/null
-sudo -n docker compose exec -T redis redis-cli DEL "eva:rc:__idx:$TENANT" >/dev/null
+# Preferred: let the application do it, so both indexes are updated the same way the
+# code does. $TENANT is the tenant UUID; run with `-e TENANT=$TENANT`.
+sudo -n docker compose exec -T -e TENANT="$TENANT" api python -c "
+import os, uuid
+from app.conversation import controls
+print(controls.cache().purge_tenant(uuid.UUID(os.environ['TENANT'])))
+"
+
+# If the API container cannot be used, do it by hand. Every command must run *inside*
+# the redis container: redis-cli is not installed on the host, and a host-side
+# `redis-cli DEL` in a loop fails silently while looking like it worked.
+# 1. Drop the tenant index, and its names from the global index, in one script.
+sudo -n docker compose exec -T redis sh -c '
+  for k in $(redis-cli ZRANGE eva:rc:__idx:'"$TENANT"' 0 -1); do
+    redis-cli ZREM eva:rc:__idx:__all "$k" >/dev/null
+  done
+  redis-cli DEL eva:rc:__idx:'"$TENANT"' >/dev/null
+'
+# 2. Delete the entries themselves.
+sudo -n docker compose exec -T redis sh -c '
+  redis-cli --scan --pattern eva:rc:*:'"$TENANT"':* | while read k; do redis-cli DEL "$k" >/dev/null; done
+'
 ```
 
-The first line removes the entries; the second removes their names from the global index
-while the tenant index can still be read; the third drops the tenant index. This mirrors
+The first form calls the same function the routes call. The hand form mirrors
 `ResponseCache.purge_tenant` — it is coarse on purpose, and it never touches another
 tenant's keys because `$TENANT` is in every pattern.
 
