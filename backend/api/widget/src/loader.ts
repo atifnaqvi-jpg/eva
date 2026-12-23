@@ -31,6 +31,10 @@ interface LoaderConfig {
   primaryColor: string;
   position: "bottom-right" | "bottom-left";
   avatarUrl: string | null;
+  // Teaser bubbles (two lines above the launcher before the chat is opened).
+  // Optional: absent means no teaser, so every existing host page is unchanged.
+  teaserGreeting: string | null;
+  teaserQuestion: string | null;
 }
 
 const Z = 2147483000;
@@ -59,6 +63,8 @@ function readConfig(): LoaderConfig | null {
     position:
       script.getAttribute("data-position") === "left" ? "bottom-left" : "bottom-right",
     avatarUrl: script.getAttribute("data-avatar"),
+    teaserGreeting: script.getAttribute("data-teaser-greeting"),
+    teaserQuestion: script.getAttribute("data-teaser-question"),
   };
 }
 
@@ -175,6 +181,12 @@ function start(): void {
     open = true;
     button.setAttribute("aria-expanded", "true");
     button.setAttribute("aria-label", "Close chat");
+    // The teaser announced the chat; the chat is now the answer to that.
+    if (teaserTimer !== null) {
+      window.clearTimeout(teaserTimer);
+      teaserTimer = null;
+    }
+    hideTeaser();
     if (!frame) createFrame();
     if (frame) frame.hidden = false;
 
@@ -247,6 +259,11 @@ function start(): void {
     if (frame) frame.hidden = true;
     frame?.contentWindow?.focus();
     button.focus();
+    // Same as the reference: the greeting bubbles return once the panel is closed,
+    // because they are the launcher talking, not part of the panel.
+    if (!teaserDismissed && (cfg.teaserGreeting || cfg.teaserQuestion)) {
+      showTeaser();
+    }
   }
 
   async function ensureConversation(): Promise<string | null> {
@@ -548,6 +565,118 @@ function start(): void {
     }
   }
 
+  // ---- Teaser bubbles (above the launcher, before the chat is opened) ----------
+  // Two short speech bubbles announcing the chat the way the reference widget does:
+  // "Hey there" and "How can I help you today?", with a close (x) control. Shown
+  // ~2 s after the page loads, hidden while the panel is open, and gone for this
+  // page load once dismissed -- a dismissal is a page-load decision, not a stored
+  // one, so SEC-08 ("nothing stored before the visitor opens the chat") still holds:
+  // the dismiss handler writes nothing to storage and the bubbles reappear on reload.
+
+  const TEASER_DELAY_MS = 2000;
+  let teaser: HTMLDivElement | null = null;
+  let teaserTimer: number | null = null;
+  let teaserDismissed = false;
+
+  function buildTeaser(): HTMLDivElement {
+    const wrap = document.createElement("div");
+    wrap.setAttribute("data-eva-teaser", "1");
+    // Positioned above the launcher on the same side. Width is capped so long
+    // questions wrap inside the bubble instead of stretching across the page.
+    wrap.style.cssText = [
+      "position:fixed",
+      `bottom:${MARGIN + BTN + 14}px`,
+      `${side}:${MARGIN}px`,
+      "display:flex",
+      "flex-direction:column",
+      "align-items:flex-end",
+      "gap:8px",
+      "max-width:min(320px, calc(100vw - 2 * " + MARGIN + "px))",
+      `z-index:${Z}`,
+      "font:15px/1.35 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif",
+      "pointer-events:auto",
+    ].join(";");
+
+    function bubble(text: string, primary: boolean): HTMLDivElement {
+      const el = document.createElement("div");
+      el.textContent = text; // text node, never HTML: the copy is tenant-supplied
+      el.style.cssText = [
+        "background:#ffffff",
+        "color:#111827",
+        "border-radius:18px",
+        "padding:10px 14px",
+        "box-shadow:0 4px 16px rgba(0,0,0,.18)",
+        "max-width:100%",
+        "word-wrap:break-word",
+        primary ? "" : "margin-right:8px",
+      ].filter(Boolean).join(";");
+      return el;
+    }
+
+    // The close control sits at the top-right, on the first bubble, like the
+    // reference screenshot. A real button so it is keyboard reachable.
+    const close = document.createElement("button");
+    close.type = "button";
+    close.setAttribute("aria-label", "Dismiss chat message");
+    close.textContent = "\u00d7";
+    close.style.cssText = [
+      "position:absolute",
+      "top:-10px",
+      "right:-8px",
+      "width:24px",
+      "height:24px",
+      "border-radius:50%",
+      "border:0",
+      "background:#9ca3af",
+      "color:#fff",
+      "font-size:16px",
+      "line-height:24px",
+      "text-align:center",
+      "cursor:pointer",
+      "padding:0",
+    ].join(";");
+    close.addEventListener("click", (event: Event) => {
+      event.stopPropagation();
+      dismissTeaser();
+    });
+
+    // Render exactly the lines the tenant set: a half-configured teaser shows one
+    // bubble rather than a default the owner never wrote (and the default is also
+    // not this module's to invent -- the copy is the tenant's).
+    if (cfg.teaserGreeting) wrap.append(bubble(cfg.teaserGreeting, true));
+    if (cfg.teaserQuestion) wrap.append(bubble(cfg.teaserQuestion, false));
+    wrap.style.position = "fixed";
+    wrap.append(close);
+    return wrap;
+  }
+
+  function showTeaser(): void {
+    if (teaserDismissed || open || !cfg.teaserGreeting && !cfg.teaserQuestion) return;
+    if (!teaser) {
+      teaser = buildTeaser();
+      document.body.append(teaser);
+    }
+    teaser.hidden = false;
+  }
+
+  function hideTeaser(): void {
+    if (teaser) teaser.hidden = true;
+  }
+
+  function dismissTeaser(): void {
+    teaserDismissed = true;
+    hideTeaser();
+  }
+
+  function scheduleTeaser(): void {
+    if (teaserTimer !== null) return;
+    if (!cfg.teaserGreeting && !cfg.teaserQuestion) return; // no teaser requested
+    teaserTimer = window.setTimeout(() => {
+      teaserTimer = null;
+      showTeaser();
+    }, TEASER_DELAY_MS);
+  }
+
   button.addEventListener("click", () => {
     if (open) closeChat();
     else void openChat();
@@ -566,6 +695,7 @@ function start(): void {
 
   window.addEventListener("message", onMessage);
   document.body.append(button);
+  scheduleTeaser();
   void identity;
 }
 

@@ -101,4 +101,15 @@ def normalise(raw: object) -> dict[str, str]:
     if header:
         out["headerText"] = header
 
+    # Teaser bubbles shown above the launcher before the chat is opened. Both are
+    # plain short lines rendered into the host page as text nodes (never HTML), so
+    # they get the same length cap and control-character strip as headerText.
+    greeting = _text(raw.get("teaserGreeting"))
+    if greeting:
+        out["teaserGreeting"] = greeting
+
+    question = _text(raw.get("teaserQuestion"))
+    if question:
+        out["teaserQuestion"] = question
+
     return out

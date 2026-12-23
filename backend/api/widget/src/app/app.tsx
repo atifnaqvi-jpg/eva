@@ -24,6 +24,8 @@ interface Appearance {
   primaryColor?: string;
   avatarUrl?: string;
   headerText?: string;
+  teaserGreeting?: string;
+  teaserQuestion?: string;
 }
 
 interface Bot {

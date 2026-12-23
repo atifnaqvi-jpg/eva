@@ -342,7 +342,31 @@ def embed_snippet(
     # the stack the owner is actually using.
     base = str(request.base_url).rstrip("/")
     script_url = f"{base}/widget/loader.js"
-    snippet = f'<script src="{script_url}" data-bot="{row["public_id"]}" defer></script>'
+    # Teaser bubbles ride on the tag because the loader cannot know the bot's
+    # appearance before the visitor opens the chat (SEC-08: nothing fetched or stored
+    # before the click). Only set (validated) lines are emitted, so a bot without a
+    # teaser gets exactly the snippet it had before.
+    teaser = appearance.normalise(row["appearance"])
+    attrs = ""
+    if "teaserGreeting" in teaser:
+        attrs += f' data-teaser-greeting="{_attr_escape(teaser["teaserGreeting"])}"'
+    if "teaserQuestion" in teaser:
+        attrs += f' data-teaser-question="{_attr_escape(teaser["teaserQuestion"])}"'
+    snippet = (
+        f'<script src="{script_url}" data-bot="{row["public_id"]}"{attrs} defer></script>'
+    )
     return EmbedSnippet(
         public_id=row["public_id"], snippet=snippet, script_url=script_url
+    )
+
+
+def _attr_escape(value: str) -> str:
+    """Escape a validated appearance string for an HTML attribute.
+
+    appearance.normalise has already stripped control characters and capped the
+    length; what is left can still contain " or & which would break out of the
+    attribute in the snippet a tenant pastes into their own page.
+    """
+    return (
+        value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
     )

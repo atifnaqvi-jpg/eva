@@ -110,3 +110,17 @@ def test_position_is_a_closed_set() -> None:
     assert appearance.normalise({"position": "bottom-right"})["position"] == "bottom-right"
     for bad in ("left", "top-right", "fixed", "", "bottom-right;top:0"):
         assert "position" not in appearance.normalise({"position": bad}), bad
+
+
+def test_teaser_fields_round_trip_and_are_capped_like_header_text() -> None:
+    configured = {
+        "teaserGreeting": "Hey there",
+        "teaserQuestion": "How can I help you today?",
+    }
+    assert appearance.normalise(configured) == configured
+    # Over-long and blank lines are dropped, control chars stripped: these strings
+    # are rendered above the launcher in someone else\x27s page.
+    assert "teaserGreeting" not in appearance.normalise({"teaserGreeting": "x" * 61})
+    assert "teaserQuestion" not in appearance.normalise({"teaserQuestion": "   "})
+    cleaned = appearance.normalise({"teaserGreeting": "Hey\u202e there"})
+    assert cleaned["teaserGreeting"] == "Hey there"

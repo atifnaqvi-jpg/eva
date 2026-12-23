@@ -447,3 +447,36 @@ def test_active_knowledge_version_is_null_until_something_is_published(owner) ->
             )
             conn.execute("DELETE FROM knowledge_sets WHERE id = %s", (set_id,))
             conn.execute("DELETE FROM document_versions WHERE id = %s", (version_id,))
+
+
+def test_embed_snippet_carries_the_teaser_attributes_only_when_configured(owner) -> None:
+    """WIDG-19: the teaser copy is in appearance, but the loader cannot read
+    appearance before the click (SEC-08) -- so the generated snippet must carry the
+    two lines as data attributes, and must not change at all when none are set."""
+    client = owner["client"]
+    bot_id = owner["bot_id"]
+    plain = client.get(f"/api/v1/bots/{bot_id}/embed-snippet").json()["snippet"]
+    assert "data-teaser" not in plain
+
+    configured = client.patch(
+        f"/api/v1/bots/{bot_id}",
+        json={
+            "appearance": {
+                "primaryColor": "#f5c400",
+                "teaserGreeting": "Hey there",
+                "teaserQuestion": "How can I help you today?",
+            }
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    snippet = client.get(f"/api/v1/bots/{bot_id}/embed-snippet").json()["snippet"]
+    assert 'data-teaser-greeting="Hey there"' in snippet
+    assert 'data-teaser-question="How can I help you today?"' in snippet
+    # An attribute-hostile value cannot break out of the tag.
+    hostile = client.patch(
+        f"/api/v1/bots/{bot_id}",
+        json={"appearance": {"teaserGreeting": 'He said "hi" & left'}},
+    )
+    assert hostile.status_code == 200, hostile.text
+    escaped = client.get(f"/api/v1/bots/{bot_id}/embed-snippet").json()["snippet"]
+    assert 'data-teaser-greeting="He said &quot;hi&quot; &amp; left"' in escaped

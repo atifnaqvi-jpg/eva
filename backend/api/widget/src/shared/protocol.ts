@@ -83,6 +83,10 @@ export interface Appearance {
   position?: "bottom-right" | "bottom-left";
   avatarUrl?: string;
   headerText?: string;
+  /** Line 1 of the teaser bubbles shown above the launcher before the chat is opened. */
+  teaserGreeting?: string;
+  /** Line 2 of the teaser bubbles. */
+  teaserQuestion?: string;
 }
 
 const TO_APP = new Set(["hello", "session", "turn"]);
