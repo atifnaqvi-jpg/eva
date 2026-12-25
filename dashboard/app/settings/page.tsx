@@ -31,6 +31,7 @@ import {
   type Profile,
   type WebhookSummary,
 } from "@/lib/api";
+import ModelSettingsCard from "./model-card";
 
 /**
  * Settings (ADMN-10, §18.1; controls added by ADMN-16; copy corrected by ADMN-14).
@@ -541,13 +542,16 @@ export default function SettingsPage() {
           Keys are write-only: this page can show the last four characters and nothing
           more, because no endpoint returns a key.
         </p>
-        {credentials.length === 0 ? (
+        {credentials.filter((item) => item.provider !== "custom").length === 0 ? (
           <p style={styles.hint}>
-            None configured. The platform&apos;s own model is used unless you add one.
+            None configured. The platform&apos;s own model is used unless you add one and
+            choose it in the Model section below.
           </p>
         ) : (
           <ul style={styles.list}>
-            {credentials.map((credential) => (
+            {credentials
+              .filter((item) => item.provider !== "custom")
+              .map((credential) => (
               <li key={credential.provider}>
                 <strong>{credential.provider}</strong>{" "}
                 <span style={styles.mono}>•••• {credential.last4}</span>{" "}
@@ -600,6 +604,8 @@ export default function SettingsPage() {
           </p>
         </form>
       </section>
+
+      <ModelSettingsCard credentials={credentials} onChanged={load} />
 
       <section style={styles.card}>
         <h2 style={styles.h2}>Webhooks</h2>

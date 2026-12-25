@@ -488,8 +488,9 @@ export function listCredentials(): Promise<Credential[]> {
   return request<Credential[]>("/api/v1/settings/credentials");
 }
 
-/** Providers the API accepts a key for. Mirrors `security.vault.ALLOWED_PROVIDERS`;
- *  an unlisted name is rejected by the endpoint, so offering it would only fail. */
+/** The fixed providers this form offers a key for. Mirrors `security.vault.ALLOWED_PROVIDERS`
+ *  minus `custom`: the custom endpoint (display name, base URL, protocol) is configured
+ *  in the Model card, not here. An unlisted name is rejected by the endpoint. */
 export const CREDENTIAL_PROVIDERS = ["openai", "anthropic", "deepseek", "ollama_cloud"] as const;
 
 /** The response carries only the provider and last four characters — there is no
@@ -503,6 +504,57 @@ export function setCredential(provider: string, apiKey: string): Promise<Credent
 
 export function deleteCredential(provider: string): Promise<void> {
   return request<void>(`/api/v1/settings/credentials/${provider}`, { method: "DELETE" });
+}
+
+export type LlmChoice = { provider: string; model: string };
+
+export type LlmCustomEndpoint = { name: string; base_url: string; protocol: string };
+
+/** A tenant's chosen model (2026-12-25). `primary: null` means the platform default. */
+export type LlmSettings = {
+  primary: LlmChoice | null;
+  fallback: LlmChoice | null;
+  custom: LlmCustomEndpoint | null;
+  platform_default: LlmChoice;
+};
+
+export function getLlmSettings(): Promise<LlmSettings> {
+  return request<LlmSettings>("/api/v1/settings/llm");
+}
+
+export function updateLlmSettings(patch: {
+  primary: LlmChoice | null;
+  fallback: LlmChoice | null;
+}): Promise<LlmSettings> {
+  return request<LlmSettings>("/api/v1/settings/llm", {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function setCustomEndpoint(body: {
+  name: string;
+  base_url: string;
+  protocol: string;
+  api_key?: string;
+}): Promise<LlmSettings> {
+  return request<LlmSettings>("/api/v1/settings/llm/custom", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteCustomEndpoint(): Promise<LlmSettings> {
+  return request<LlmSettings>("/api/v1/settings/llm/custom", { method: "DELETE" });
+}
+
+export function listProviderModels(
+  provider: string,
+): Promise<{ provider: string; models: string[] }> {
+  return request<{ provider: string; models: string[] }>(
+    `/api/v1/settings/credentials/${encodeURIComponent(provider)}/models`,
+    { method: "POST" },
+  );
 }
 
 export function listWebhooks(): Promise<WebhookSummary[]> {

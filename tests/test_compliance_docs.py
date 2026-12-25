@@ -112,21 +112,28 @@ def test_every_runtime_provider_has_a_declared_display_name() -> None:
     )
 
 
-def test_stored_but_unusable_providers_are_not_named_as_sub_processors() -> None:
-    """``vault.ALLOWED_PROVIDERS`` accepts keys for providers with no runtime profile.
+def test_the_tenant_supplied_endpoint_is_not_presented_as_a_sub_processor() -> None:
+    """``custom`` is a slot for whatever endpoint the business configures.
 
-    A key can be stored for OpenAI or Anthropic, but nothing can send them a
-    conversation, so naming them would overstate the processing chain — the exact
-    opposite of the error a careless template makes, and just as wrong.
+    Until 2026-12-25 ``vault.ALLOWED_PROVIDERS`` accepted keys for OpenAI and
+    Anthropic while no runtime could call them, and the documents correctly omitted
+    them. Both are runtime providers now (PROFILES + re-rendered documents); the
+    only storable name left without a fixed profile is ``custom``. It has no fixed
+    identity, so no document may present it as a named sub-processor.
+
+    A word-boundary check because "Custom" is a substring of "Customer records".
     """
     from app.security import vault
 
     storable_only = set(vault.ALLOWED_PROVIDERS) - set(facts.PROFILES)
-    assert storable_only, "premise of this test no longer holds; review the inventory"
-    document = "\n".join(_committed().values())
-    for key in storable_only:
-        assert key.title() not in document, (
-            f"{key} cannot process a conversation but is named in the documents"
+    assert storable_only == {"custom"}, (
+        "only the tenant-supplied endpoint should lack a fixed profile; "
+        "a fixed provider must be disclosed"
+    )
+    pattern = re.compile(r"\bCustom\b")
+    for name, content in _committed().items():
+        assert not pattern.search(content), (
+            f"{name} names the custom slot as a sub-processor"
         )
 
 

@@ -12,6 +12,13 @@ import {
   type BotPatch,
   type EmbedSnippet,
 } from "@/lib/api";
+import {
+  COLOUR_PRESETS,
+  colourLabel,
+  isHexColour,
+  onBrandContrast,
+  toSixDigitHex,
+} from "@/lib/colour";
 
 /**
  * Bot configuration (ADMN-03, §17.2).
@@ -134,6 +141,11 @@ export default function BotPage() {
 
   const effectiveColour = bot.appearance.primaryColor ?? bot.appearance_defaults.primaryColor;
   const colourIsDefault = bot.appearance.primaryColor === undefined;
+  // The palette edits `colour`; blank means "use the default", which is what a
+  // cleared field has always meant to the API.
+  const selectedColour = colour.trim() || effectiveColour;
+  const contrast = onBrandContrast(selectedColour);
+  const pickerValue = toSixDigitHex(selectedColour) ?? toSixDigitHex(effectiveColour) ?? "#1f6feb";
 
   return (
     <main style={styles.page}>
@@ -183,23 +195,53 @@ export default function BotPage() {
           </span>
         </label>
 
-        <label style={styles.field}>
-          Colour
-          <span style={styles.row}>
-            <input
-              value={colour}
-              onChange={(event) => setColour(event.target.value)}
-              placeholder={bot.appearance_defaults.primaryColor}
-              maxLength={7}
-              style={{ ...styles.input, maxWidth: 140 }}
-            />
-            <span style={{ ...styles.swatch, background: effectiveColour }} aria-hidden />
-            <span style={styles.sub}>
-              #rgb or #rrggbb. Currently using {effectiveColour}
-              {colourIsDefault ? " (the default)" : ""}.
-            </span>
+        <div style={styles.field}>
+          <span>Colour</span>
+          <div style={styles.palette} role="group" aria-label="Brand colour">
+            {COLOUR_PRESETS.map((preset) => {
+              const selected = selectedColour.toLowerCase() === preset.hex.toLowerCase();
+              return (
+                <button
+                  key={preset.hex}
+                  type="button"
+                  aria-label={preset.name}
+                  aria-pressed={selected}
+                  title={`${preset.name} · ${preset.hex}`}
+                  onClick={() => setColour(preset.hex)}
+                  style={{
+                    ...styles.paletteSwatch,
+                    background: preset.hex,
+                    boxShadow: selected ? "0 0 0 2px #fff, 0 0 0 4px #111827" : "none",
+                  }}
+                />
+              );
+            })}
+            <label style={styles.customColour}>
+              <input
+                type="color"
+                aria-label="Custom colour"
+                value={pickerValue}
+                onChange={(event) => setColour(event.target.value)}
+                style={styles.colourInput}
+              />
+              Custom…
+            </label>
+          </div>
+          <span style={styles.sub}>
+            {colourLabel(selectedColour)} · {selectedColour}
+            {colourIsDefault ? " (the default)" : ""}
+            {contrast !== null ? ` — text contrast ${contrast.toFixed(1)}:1` : ""}.
           </span>
-        </label>
+          {colour ? (
+            <button
+              type="button"
+              onClick={() => setColour("")}
+              style={styles.linkButton}
+            >
+              Use the default colour
+            </button>
+          ) : null}
+        </div>
 
         <label style={styles.field}>
           Position
@@ -315,6 +357,47 @@ const styles: Record<string, React.CSSProperties> = {
   range: { marginTop: "0.4rem" },
   sub: { color: "#6b7280", fontSize: "0.75rem", marginTop: "0.25rem" },
   swatch: { width: 22, height: 22, borderRadius: 4, border: "1px solid #d1d5db" },
+  palette: {
+    display: "grid",
+    gridTemplateColumns: "repeat(9, 28px)",
+    gap: "0.4rem",
+    marginTop: "0.4rem",
+    alignItems: "center",
+  },
+  paletteSwatch: {
+    width: 28,
+    height: 28,
+    borderRadius: 6,
+    border: "1px solid rgba(0,0,0,.15)",
+    cursor: "pointer",
+    padding: 0,
+  },
+  customColour: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.35rem",
+    fontSize: "0.78rem",
+    cursor: "pointer",
+  },
+  colourInput: {
+    width: 28,
+    height: 28,
+    border: "1px solid #d1d5db",
+    borderRadius: 6,
+    padding: 0,
+    background: "none",
+    cursor: "pointer",
+  },
+  linkButton: {
+    alignSelf: "flex-start",
+    border: 0,
+    background: "none",
+    padding: 0,
+    color: "#1f6feb",
+    cursor: "pointer",
+    fontSize: "0.75rem",
+    textDecoration: "underline",
+  },
   checkboxRow: { display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.85rem" },
   button: {
     alignSelf: "flex-start",

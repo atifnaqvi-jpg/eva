@@ -59,6 +59,39 @@ def _error(code: str, message: str, http: int) -> HTTPException:
     )
 
 
+def _clear_llm_selection(session, tenant_id, provider: str) -> None:
+    """Drop a primary/fallback that names a provider whose key was just removed.
+
+    Without this the tenant's next turn resolves a credential that no longer exists
+    and degrades to the handover message. Clearing the selection returns them to the
+    platform default instead — the same state they were in before they chose it.
+    """
+    value = session.execute(
+        text("SELECT settings FROM tenants WHERE id = :t"), {"t": str(tenant_id)}
+    ).scalar()
+    if not isinstance(value, dict):
+        return
+    llm = value.get("llm")
+    if not isinstance(llm, dict):
+        return
+    changed = False
+    for slot in ("primary", "fallback"):
+        choice = llm.get(slot)
+        if isinstance(choice, dict) and choice.get("provider") == provider:
+            llm[slot] = None
+            changed = True
+    if not changed:
+        return
+    session.execute(
+        text(
+            "UPDATE tenants SET settings = jsonb_set("
+            "  coalesce(settings, '{}'::jsonb), '{llm}', CAST(:block AS jsonb), true"
+            ") WHERE id = :t"
+        ),
+        {"block": json.dumps(llm), "t": str(tenant_id)},
+    )
+
+
 def _bad_provider() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
@@ -219,6 +252,8 @@ def delete_credential(
         vault.delete(deleted["key_reference"])
     except vault.VaultError:
         pass
+
+    _clear_llm_selection(session, user.tenant_id, provider)
 
     record(
         session,

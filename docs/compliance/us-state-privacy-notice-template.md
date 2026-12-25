@@ -79,7 +79,7 @@ the consumer controls, not a share with anyone: the identifier still reaches no 
 except the business's own assistant.
 
 What the platform does do is send conversation content to the model providers named in
-the GDPR notice and the data processing agreement — Ollama Cloud, DeepSeek — so that they can
+the GDPR notice and the data processing agreement — Ollama Cloud, DeepSeek, OpenAI, Anthropic — so that they can
 compose an answer. Those are **service providers** acting on the business's instructions
 under contract, which the CCPA treats as a disclosure for a business purpose, not a sale
 or a share. No other party receives conversation content.

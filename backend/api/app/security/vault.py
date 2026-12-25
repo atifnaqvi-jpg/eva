@@ -44,7 +44,7 @@ DEFAULT_VAULT_DIR = "/var/lib/eva/secrets"
 # Providers whose names become path components, so the set is closed rather than
 # sanitised: a caller-supplied provider string in a path is a traversal bug waiting
 # to happen, and an allowlist cannot be outgrown by a crafted value.
-ALLOWED_PROVIDERS = frozenset({"ollama_cloud", "deepseek", "openai", "anthropic"})
+ALLOWED_PROVIDERS = frozenset({"ollama_cloud", "deepseek", "openai", "anthropic", "custom"})
 
 
 class VaultError(RuntimeError):

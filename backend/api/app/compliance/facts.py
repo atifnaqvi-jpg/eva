@@ -77,6 +77,8 @@ def fill(name: str) -> str:
 PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "ollama_cloud": "Ollama Cloud",
     "deepseek": "DeepSeek",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
 }
 
 
@@ -113,11 +115,11 @@ def sub_processors() -> list[SubProcessor]:
     """The LLM providers reachable at runtime, in chain order (§11.1).
 
     Derived from ``PROFILES`` rather than a list in the document, because a provider
-    the runtime can call is a sub-processor by definition. Note the asymmetry that
-    matters legally: ``vault.ALLOWED_PROVIDERS`` also accepts ``openai`` and
-    ``anthropic`` for *storage*, but neither has a runtime profile, so neither can
-    process a conversation — they are not sub-processors, and listing them would
-    overstate the chain while omitting one from ``PROFILES`` would understate it.
+    the runtime can call is a sub-processor by definition. On 2026-12-25 OpenAI and
+    Anthropic became tenant-selectable providers and were added to PROFILES, so they
+    are now disclosed; the only storable name without a fixed profile is ``custom``,
+    a tenant-supplied endpoint that is not a named third party (pinned by
+    ``tests/test_compliance_docs.py``).
     """
     return [
         SubProcessor(

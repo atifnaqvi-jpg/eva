@@ -500,6 +500,17 @@ async def _turn_events(
 
     settings = suggestion_engine.settings(context["suggestion_settings"])
     chosen_model = model or LLM_DEFAULT_MODEL
+    # 2026-12-25. A tenant who saved their own key and picked a provider+model:
+    # that chain (and its optional fallback) replaces the platform default for
+    # this turn. No selection -> the caller's provider and LLM_DEFAULT_MODEL, as
+    # before. ``resolve`` returns None when nothing is configured.
+    from app.conversation import tenant_llm as _tenant_llm
+
+    _resolved = _tenant_llm.resolve(
+        session, tenant_id, context.get("tenant_settings")
+    )
+    if _resolved is not None:
+        provider, chosen_model = _resolved
 
     # The embedder is a provider too, so its failures fall under item 5: an outage
     # degrades to offline-plus-handover, never an exception. In practice this is the

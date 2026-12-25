@@ -71,6 +71,22 @@ PROFILES: dict[str, ProviderProfile] = {
         model_prefix="deepseek/",
         api_key_env="DEEPSEEK_API_KEY",
     ),
+    # Tenant-selected providers (2026-12-25). "openai" is OpenAI-compatible and is
+    # served by OpenAiCompatibleProvider; "anthropic" is a profile here so the
+    # compliance inventory sees it, but its protocol is implemented by
+    # AnthropicProvider (app/conversation/anthropic_provider.py), not this client.
+    "openai": ProviderProfile(
+        key="openai",
+        base_url="https://api.openai.com/v1",
+        model_prefix="openai/",
+        api_key_env="OPENAI_API_KEY",
+    ),
+    "anthropic": ProviderProfile(
+        key="anthropic",
+        base_url="https://api.anthropic.com",
+        model_prefix="anthropic/",
+        api_key_env="ANTHROPIC_API_KEY",
+    ),
 }
 
 

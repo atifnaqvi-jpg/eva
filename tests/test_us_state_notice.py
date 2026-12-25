@@ -328,11 +328,14 @@ def test_the_notice_does_not_claim_a_backup_regime_beyond_the_code() -> None:
 
 
 @pytest.mark.parametrize("name", [NOTICE, "privacy-notice-template.md", "dpa-skeleton.md"])
-def test_no_document_names_a_storable_but_unusable_provider(name: str) -> None:
-    """Same asymmetry the GDPR notice asserts: storage is not processing."""
+def test_no_document_names_the_tenant_supplied_endpoint_as_a_provider(name: str) -> None:
+    """The ``custom`` slot is tenant-supplied and has no fixed identity to name.
+
+    A word-boundary check: "Custom" is a substring of "Customer records".
+    """
     from app.security import vault
 
     storable_only = set(vault.ALLOWED_PROVIDERS) - set(facts.PROFILES)
     document = _committed(name)
     for key in storable_only:
-        assert key.title() not in document
+        assert not re.search(rf"\b{re.escape(key.title())}\b", document)

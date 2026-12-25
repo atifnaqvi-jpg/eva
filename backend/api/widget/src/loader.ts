@@ -23,6 +23,7 @@
 import { isToLoader, PROTOCOL_VERSION } from "./shared/protocol";
 import type { Citation, Handover } from "./shared/protocol";
 import { createIdentity } from "./shared/identity";
+import { readableText } from "./shared/contrast";
 
 interface LoaderConfig {
   apiBase: string;
@@ -97,7 +98,7 @@ function start(): void {
     "border-radius:50%",
     "border:0",
     `background:${cfg.primaryColor}`,
-    "color:#fff",
+    `color:${readableText(cfg.primaryColor)}`,
     "cursor:pointer",
     "box-shadow:0 4px 16px rgba(0,0,0,.24)",
     `z-index:${Z}`,

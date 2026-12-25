@@ -19,6 +19,7 @@ import type { Citation, Handover, ToApp } from "../shared/protocol";
 import { PROTOCOL_VERSION } from "../shared/protocol";
 import { parseBlocks } from "../shared/markdown";
 import type { Block, Inline } from "../shared/markdown";
+import { readableText } from "../shared/contrast";
 
 interface Appearance {
   primaryColor?: string;
@@ -61,15 +62,15 @@ const CSS = `
 html,body{margin:0;height:100%;font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#111827;background:#fff}
 #root{height:100%}
 .wrap{display:flex;flex-direction:column;height:100%;background:#fff}
-header{display:flex;align-items:center;gap:10px;padding:12px 14px;background:var(--brand);color:#fff}
+header{display:flex;align-items:center;gap:10px;padding:12px 14px;background:var(--brand);color:var(--on-brand)}
 header h1{font-size:15px;margin:0;font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .avatar{width:28px;height:28px;border-radius:50%;object-fit:cover;background:rgba(255,255,255,.25)}
-.close{background:transparent;border:0;color:#fff;cursor:pointer;min-width:44px;min-height:44px;border-radius:8px;font-size:18px;line-height:1}
+.close{background:transparent;border:0;color:var(--on-brand);cursor:pointer;min-width:44px;min-height:44px;border-radius:8px;font-size:18px;line-height:1}
 .close:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #111827;outline-offset:2px}
 .log{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
 .msg{max-width:88%;border-radius:14px;padding:9px 12px;word-wrap:break-word;overflow-wrap:anywhere}
 .msg.bot{background:#f1f3f5;align-self:flex-start;border-top-left-radius:4px}
-.msg.visitor{background:var(--brand);color:#fff;align-self:flex-end;border-top-right-radius:4px}
+.msg.visitor{background:var(--brand);color:var(--on-brand);align-self:flex-end;border-top-right-radius:4px}
 .msg p{margin:0 0 6px}.msg p:last-child{margin-bottom:0}
 .msg pre{background:rgba(0,0,0,.06);padding:8px;border-radius:8px;overflow-x:auto;margin:6px 0}
 .msg code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
@@ -103,8 +104,8 @@ footer{padding:0 14px 8px;font-size:11px;color:#6b7280;display:flex;justify-cont
 @keyframes b{0%,60%,100%{opacity:.3}30%{opacity:1}}
 .notice{background:#fef3c7;color:#92400e;padding:8px 12px;font-size:13px;border-radius:8px;margin:8px 14px}
 .offline{background:#eef2ff;color:#3730a3;padding:8px 12px;font-size:13px;border-radius:8px;margin:8px 14px}
-.human{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.4);color:#fff;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;white-space:nowrap}
-.human:hover{background:rgba(255,255,255,.26)}
+.human{background:rgba(255,255,255,.16);background:color-mix(in srgb,var(--on-brand) 14%,transparent);border:1px solid rgba(255,255,255,.4);border-color:color-mix(in srgb,var(--on-brand) 40%,transparent);color:var(--on-brand);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;white-space:nowrap}
+.human:hover{background:rgba(255,255,255,.26);background:color-mix(in srgb,var(--on-brand) 24%,transparent)}
 /* The composer flex rule applies to every form in the panel, so
    this one has to state its layout explicitly or its labels and inputs lay out as
    one overlapping row. */
@@ -122,7 +123,7 @@ footer{padding:0 14px 8px;font-size:11px;color:#6b7280;display:flex;justify-cont
    the submit button must never be the thing that scrolls out of reach. */
 .form .actions{position:sticky;bottom:0;display:flex;gap:8px;justify-content:flex-end;background:#f9fafb;padding:8px 0 2px}
 .form button{border-radius:8px;padding:10px 14px;font-size:13px;cursor:pointer;min-height:44px}
-.form .submit{background:var(--brand);color:#fff;border:0;font-weight:600}
+.form .submit{background:var(--brand);color:var(--on-brand);border:0;font-weight:600}
 .form .cancel{background:#fff;border:1px solid #d1d5db}
 .form .err{color:#b91c1c;font-size:12px;margin:0 0 8px}
 @media (prefers-reduced-motion:reduce){.typing i{animation:none}}
@@ -466,13 +467,14 @@ export function App(): preact.VNode {
     !handedOver && (Boolean(handover?.requires_contact) || (!online && !dismissedForm));
 
   const brand = bot?.appearance.primaryColor ?? "#1f6feb";
+  const onBrand = readableText(brand);
   const welcome = useMemo(
     () => bot?.welcome ?? "Hi! Ask me anything about our products and services.",
     [bot],
   );
 
   return (
-    <div class="wrap" style={{ ["--brand" as string]: brand }} ref={panelRef}>
+    <div class="wrap" style={{ ["--brand" as string]: brand, ["--on-brand" as string]: onBrand }} ref={panelRef}>
       <style>{CSS}</style>
       <header>
         {bot?.appearance.avatarUrl ? (
@@ -710,7 +712,7 @@ export function App(): preact.VNode {
           type="submit"
           aria-label="Send message"
           disabled={thinking || !draft.trim()}
-          style={`min-width:44px;min-height:44px;border-radius:10px;border:0;background:${brand};color:#fff;cursor:pointer`}
+          style={`min-width:44px;min-height:44px;border-radius:10px;border:0;background:${brand};color:${onBrand};cursor:pointer`}
         >
           ➤
         </button>

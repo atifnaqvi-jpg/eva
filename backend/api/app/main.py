@@ -21,6 +21,7 @@ from app.conversation.erasure import router as erasure_router
 from app.observability.debug import router as debug_router
 from app.analytics.router import router as analytics_router
 from app.settings.router import router as settings_router
+from app.settings.llm_router import router as llm_settings_router
 from app.handover.webhook_router import router as webhook_router
 from app.widget.router import router as widget_router
 from app.knowledge.router import router as knowledge_router
@@ -130,6 +131,7 @@ app.include_router(debug_router, prefix="/api/v1")
 app.include_router(analytics_router, prefix="/api/v1")
 app.include_router(widget_router, prefix="/api/v1")
 app.include_router(settings_router, prefix="/api/v1")
+app.include_router(llm_settings_router, prefix="/api/v1")
 app.include_router(webhook_router, prefix="/api/v1")
 # OPS-03. `/metrics` deliberately carries NO `/api/v1` prefix and is deliberately not
 # routed by `caddy/Caddyfile`: a future Prometheus scrapes it container-to-container,

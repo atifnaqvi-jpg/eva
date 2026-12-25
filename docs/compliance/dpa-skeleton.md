@@ -87,10 +87,14 @@ the data and is not given prompts to process.
 |---|---|---|---|
 | Ollama Cloud | Prompt completion and handover summarisation | The visitor's messages, the conversation's recent history, retrieved knowledge-base passages, the business's bot instructions, and — for a handover summary — the compiled transcript including the visitor's name, email address and page URL when they supplied them. | Per the provider's own terms; confirm and record the processing region before publishing. |
 | DeepSeek | Prompt completion and handover summarisation | The visitor's messages, the conversation's recent history, retrieved knowledge-base passages, the business's bot instructions, and — for a handover summary — the compiled transcript including the visitor's name, email address and page URL when they supplied them. | Per the provider's own terms; confirm and record the processing region before publishing. |
+| OpenAI | Prompt completion and handover summarisation | The visitor's messages, the conversation's recent history, retrieved knowledge-base passages, the business's bot instructions, and — for a handover summary — the compiled transcript including the visitor's name, email address and page URL when they supplied them. | Per the provider's own terms; confirm and record the processing region before publishing. |
+| Anthropic | Prompt completion and handover summarisation | The visitor's messages, the conversation's recent history, retrieved knowledge-base passages, the business's bot instructions, and — for a handover summary — the compiled transcript including the visitor's name, email address and page URL when they supplied them. | Per the provider's own terms; confirm and record the processing region before publishing. |
 | [[FILL: hosting_sub_processor]] | Infrastructure hosting: the servers that hold the database and the stored conversations | All of the above, as stored data — not as prompts | — |
 
 - **Ollama Cloud terms:** [[FILL: provider_terms_ollama_cloud]] — the provider's data-processing terms, retention statement and processing region, recorded here.
 - **DeepSeek terms:** [[FILL: provider_terms_deepseek]] — the provider's data-processing terms, retention statement and processing region, recorded here.
+- **OpenAI terms:** [[FILL: provider_terms_openai]] — the provider's data-processing terms, retention statement and processing region, recorded here.
+- **Anthropic terms:** [[FILL: provider_terms_anthropic]] — the provider's data-processing terms, retention statement and processing region, recorded here.
 
 - The Processor will give the Business notice of any intended change concerning the
   addition or replacement of a sub-processor, with an opportunity to object.
