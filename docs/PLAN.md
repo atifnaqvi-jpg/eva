@@ -4938,3 +4938,34 @@ on a 500, no-fallback degrading to `UNAVAILABLE_MESSAGE`, Anthropic stream + com
 Full suite **1338 passed / 3 skipped**; eval gate 6 passed; dashboard tests 15 passed;
 widget tests 49 passed (11 skipped); dashboard `tsc --noEmit` and `next build` clean;
 widget `tsc --noEmit` + build clean (loader 4343 B gz). No schema change, no migration.
+
+
+---
+
+## 8.59 Security gate — two new advisories and the expired baseline (2026-12-25, code `7e0a74d`)
+
+The `security` job on `ef81501` (M9 docs) went red for reasons that predate it: two OSV
+advisories newly published against unchanged pins, and six baseline entries whose
+`review_by` (2026-12-17) had expired. The operator said "fix it". None of the findings
+was in new code.
+
+- **pypdf** 7.1.0 → **7.4.2** in `backend/api/requirements.txt` and
+  `backend/worker/requirements.txt` (GHSA-vxwm-8m4v-3m2w, fixed in 7.2.0).
+- **preact** 10.27.2 → **10.29.8** in the widget `package.json` (GHSA-36hm-qxxp-pg3m,
+  fixed in 10.27.3; 10.29.8 was already tried once and builds and tests clean).
+- **playwright** 1.49.1 → **1.55.1** in the widget devDependencies
+  (GHSA-7mvr-c777-76hp, fixed in 1.55.1; dev-only).
+- **postcss** — Next 15.5.29 pins postcss 8.4.31 and the four advisories are ≤8.5.22.
+  Added `"overrides": {"postcss": "8.5.35"}` to `dashboard/package.json`; `next build`
+  and the dashboard tests pass with it.
+- **pillow 13.0.0** — no fixed release exists (13.1.0 is not on PyPI at 2026-12-25), so
+  it gets a baseline entry with `review_by 2027-01-25` and the reachability note:
+  Pillow arrives via pdfplumber's `Pillow>=12.2.0`; the ingestion code calls pdfplumber
+  only for `extract_text` / `extract_tables` and never touches images or ImageMath.
+- The six now-fixed baseline entries were deleted — the scanner fails on stale entries.
+
+**Evidence.** `scripts/security_scan.py` → `security scan: clean (every current finding
+is baselined and in date)`, 4 findings / 4 baselined / 0 open. Backend **1338 passed /
+3 skipped**; widget 49 passed (11 skipped); dashboard 15 passed; `next build` clean with
+postcss 8.5.35. **CI on `7e0a74d` (run 51833812716): `test`, `security` and
+`widget-browser` all success.**
