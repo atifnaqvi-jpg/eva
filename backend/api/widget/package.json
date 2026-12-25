@@ -10,11 +10,11 @@
     "test:browser": "node --test test/browser.test.mjs"
   },
   "dependencies": {
-    "preact": "10.27.2"
+    "preact": "10.29.8"
   },
   "devDependencies": {
     "esbuild": "0.25.10",
-    "typescript": "5.9.3",
-    "playwright": "1.49.1"
+    "playwright": "1.55.1",
+    "typescript": "5.9.3"
   }
 }
