@@ -4865,3 +4865,76 @@ semantic layer is not built.
 `tests/test_response_cache_metrics.py` (11 tests, OPS-20) and one span test in
 `tests/test_tracing.py`. Full suite 1319 passed / 3 skipped; eval gate 6 passed. No schema
 change, no migration, no new dependency, no `compose.yaml` change.
+
+
+---
+
+## 8.58 M9 — tenant model selection (BYOK wired) and the appearance palette (2026-12-25, code `82377d1`)
+
+Operator dashboard review, 2026-12-25, answered through the grilling skill (Q1–Q11);
+design confirmed before code.
+
+**Finding 1 — the colour field.** The Chatbot screen asked for `#rrggbb` in a text
+box, and the widget painted white text on the brand colour everywhere: header,
+visitor bubble, send and send-to-team buttons, the launcher. The owner's `#f5c400` is
+~1.6:1 against white. Now `dashboard/lib/colour.ts` holds an 18-preset named palette
+(including Cobalt = the default and Amber = `#f5c400`), `colourLabel` / `contrastRatio`
+/ `onBrandText`, and the screen renders a swatch grid + a **Custom…** tile whose
+`<input type="color">` is the dialog in the owner's screenshot; the label reads
+`Amber · #f5c400 — text contrast 10.8:1`, and a "use the default colour" resets it.
+The stored value is still hex; the server allowlist is untouched. The widget computes
+its text colour from the brand's WCAG luminance (`src/shared/contrast.ts`,
+`readableText`): `--on-brand` is `#111827` for light brands and `#fff` otherwise, and
+the loader uses the same helper for the launcher.
+
+**Finding 2 — the keys were stored and never used.** `default_provider()` built the
+chain from `OLLAMA_API_KEY` / `DEEPSEEK_API_KEY`, `chosen_model` was the process-wide
+`LLM_DEFAULT_MODEL`, and `model_for()` (the per-tenant override) had no callers — so a
+saved key changed nothing. Now:
+
+- `tenants.settings -> llm` holds `primary` and `fallback` as `{provider, model}`
+  (schema frozen, §16.1 — a JSONB key like the other per-tenant policy values).
+- `app/conversation/tenant_llm.py` resolves it at the top of `_turn_events`: a
+  `PinnedModelProvider` per route (or a `FallbackChain` of two); the model string on
+  messages/cache keeps the `provider/model` shape. No selection → the caller's
+  provider and `LLM_DEFAULT_MODEL` exactly as before. A same-provider fallback gets
+  `key_override = "<provider>:fallback"` so chunk attribution and the response-cache
+  "served by the first choice" check can tell the two apart.
+- Providers: OpenAI (new `PROFILES` entry), Anthropic (`anthropic_provider.py`,
+  `/v1/messages`, `x-api-key`, `anthropic-version`), Ollama Cloud and DeepSeek as
+  before, plus one **custom** OpenAI- or Anthropic-compatible endpoint per tenant
+  (display name, base URL, protocol, optional key). The base URL is https-only and
+  passes `handover.webhooks.validate_url` (the SSRF guard used for webhook URLs).
+- `app/settings/llm_router.py`: `GET/PUT /settings/llm`, `PUT/DELETE
+  /settings/llm/custom`, `POST /settings/credentials/{provider}/models`. The model
+  list is fetched **server-side** with the decrypted saved key; only ids reach the
+  browser. `app/conversation/model_catalog.py` speaks the OpenAI `GET /models` and
+  Anthropic `GET /v1/models` shapes. Deleting a credential clears a primary/fallback
+  that named it (`_clear_llm_selection`).
+- Dashboard: a `Model` card (`dashboard/app/settings/model-card.tsx`) with primary and
+  optional fallback (provider select → **Load models** → a datalist-backed model id
+  input, so a missing id can still be typed), and the custom-endpoint form.
+- Compliance: OpenAI and Anthropic are now runtime providers, so `PROFILES` gained
+  them, `PROVIDER_DISPLAY_NAMES` gained "OpenAI"/"Anthropic", and the rendered
+  compliance docs were regenerated (DPA + privacy notice sub-processor rows and terms
+  markers; US notice provider sentence). `vault.ALLOWED_PROVIDERS` gained `custom`; the
+  old "stored but unusable" test became the tenant-supplied-endpoint check with a
+  word-boundary match ("Custom" is a substring of "Customer records").
+
+**Rulings (operator, 2026-12-25).** Q1 wire the key into the turn end to end · Q2 one
+model for everything, per workspace · Q3 OpenAI + Anthropic + Ollama Cloud + custom
+base URL, with a protocol selector · Q4 server-side list + manual id fallback;
+platform default first; saving a key alone switches nothing · Q5 optional fallback
+model; without one a failing tenant provider degrades to the "trouble answering"
+message + handover — the platform key is **not** a silent fallback · Q6 named preset
+palette + Custom picker · Q7 widget auto text colour + dashboard ratio · Q8 custom URL
+public https, SSRF-guarded · Q9 one custom endpoint per tenant · Q10 fallback may be
+any saved provider+model · Q11 "Ollama" = Ollama Cloud.
+
+**Evidence.** `tests/test_tenant_llm.py` 17 tests (settings validation, custom URL
+guard, model list with the saved key, Anthropic protocol listing, a turn answered by
+the tenant's local provider with the bare model id, a configured fallback taking over
+on a 500, no-fallback degrading to `UNAVAILABLE_MESSAGE`, Anthropic stream + complete).
+Full suite **1338 passed / 3 skipped**; eval gate 6 passed; dashboard tests 15 passed;
+widget tests 49 passed (11 skipped); dashboard `tsc --noEmit` and `next build` clean;
+widget `tsc --noEmit` + build clean (loader 4343 B gz). No schema change, no migration.

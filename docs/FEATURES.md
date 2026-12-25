@@ -232,6 +232,23 @@ Redis-backed, exact-match cache; the semantic layer is design-only (§12 of the 
 
 ---
 
+## M9 — Tenant model selection and the appearance palette
+
+Added 2026-12-25 from the operator's dashboard review (grilling Q1–Q11). Until this
+change the Chatbot colour field was a raw hex box and "Your own model keys" stored a
+key that no turn ever read: `default_provider()` was built from the platform env keys
+and the model was the process-wide `LLM_DEFAULT_MODEL`. M0–M8 rows above are not
+retroactively edited.
+
+| ID | Feature | Source | Milestone | Status |
+|---|---|---|---|---|
+| ADMN-18 | Chatbot appearance: named colour palette (18 presets) + Custom… picker; the chosen colour shows its name, hex and text contrast; a reset to the default | §12.2; R34 | M9 | **done** (`82377d1`) — `dashboard/lib/colour.ts` (presets, `colourLabel`, `contrastRatio`, `onBrandText`), `dashboard/app/bot/page.tsx` (swatch grid, `<input type="color">` Custom tile, contrast label). Stored value stays hex; the server allowlist is unchanged. |
+| WIDG-20 | Widget derives its text colour from the brand colour's luminance (header, visitor bubble, send/send-to-team, launcher) | §12.2; R34 | M9 | **done** (`82377d1`) — `backend/api/widget/src/shared/contrast.ts` `readableText()` returns `#111827` or `#fff`; `--on-brand` CSS var in app.tsx and the loader; `test/contrast.test.mjs` (4 tests). #f5c400 now gets near-black text instead of ~1.6:1 white. |
+| CONV-18 | Tenant's chosen provider + model wired into the turn: primary, optional fallback, no silent platform fallback | §11.1–11.3; R14 | M9 | **done** (`82377d1`) — `app/conversation/tenant_llm.py`; `service._turn_events` resolves `tenants.settings->llm` per turn and builds a `PinnedModelProvider` per route (or a `FallbackChain`); a same-provider fallback gets its own attribution key (`<provider>:fallback`) so a fallback answer cannot be cached as the first choice; no selection → `default_provider()` + `LLM_DEFAULT_MODEL` as before; deleting a credential clears a selection that named it. |
+| ADMN-19 | Settings "Model" card: primary + fallback, provider model list loaded server-side with the saved key, one custom OpenAI- or Anthropic-compatible endpoint | §11.1–11.3, §18.1; R14 | M9 | **done** (`82377d1`) — `app/settings/llm_router.py` (`GET/PUT /settings/llm`, `PUT/DELETE /settings/llm/custom`, `POST /settings/credentials/{provider}/models`), `app/conversation/model_catalog.py`, `app/conversation/anthropic_provider.py`; `dashboard/app/settings/model-card.tsx`. Keys stay write-only; the custom base URL is https-only and goes through `handover.webhooks.validate_url` (SSRF guard). Tests: `tests/test_tenant_llm.py` (17). |
+
+---
+
 ## Notes on provenance
 
 - `R1–R45` are frozen (blueprint §2.1). No row introduces scope beyond those and the
