@@ -29,7 +29,13 @@ from sqlalchemy.orm import Session
 
 from app.conversation.anthropic_provider import AnthropicProvider
 from app.conversation.llm import LlmProvider, UnconfiguredProvider
-from app.conversation.providers import PROFILES, OpenAiCompatibleProvider, ProviderProfile
+from app.conversation.providers import (
+    PROFILES,
+    OpenAiCompatibleProvider,
+    ProviderURLRejected,
+    ProviderProfile,
+    validate_provider_base_url,
+)
 from app.conversation.resilience import FallbackChain
 from app.security import vault
 
@@ -107,6 +113,18 @@ def _built_provider(
         custom = block.get("custom") or {}
         base_url = str(custom.get("base_url") or "").strip()
         if not base_url:
+            return None
+        # Re-validate the stored base URL before constructing anything (and before
+        # the tenant's key is read into a header). The adapters also validate on
+        # every request; doing it here makes a tenant whose endpoint has started
+        # resolving to a private address degrade cleanly rather than build a
+        # provider that can only fail later.
+        try:
+            validate_provider_base_url(base_url)
+        except ProviderURLRejected as exc:
+            logger.warning(
+                "refusing tenant %s custom LLM base_url: %s", tenant_id, exc
+            )
             return None
         protocol = str(custom.get("protocol") or "openai")
         key = _api_key(session, tenant_id, "custom") or ""

@@ -34,11 +34,43 @@ from dataclasses import dataclass, field
 import httpx
 
 from app.conversation.llm import ChatMessage, Completion, CompletionChunk
+from app.security import url_guard
 
 logger = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT = 5.0
 READ_TIMEOUT = 60.0
+
+
+class ProviderURLRejected(ValueError):
+    """The provider's base URL failed the outbound URL guard.
+
+    Raised before any request is made (and before the tenant's key is placed in a
+    header), so a stored base URL that now resolves to a private address — or a
+    redirect to one — can never be contacted.
+    """
+
+
+def validate_provider_base_url(base_url: str) -> url_guard.ValidatedURL:
+    """Validate ``base_url`` with the shared guard, raising on refusal.
+
+    The custom LLM endpoint is a tenant-supplied URL fetched from inside the
+    network, so it is subject to the same rules as webhooks/crawl: ``https``
+    (unless the operator escape hatch is on), allowlisted ports, every resolved
+    address globally routable. Called on *every* outbound request, not only at
+    save time, because DNS is mutable.
+    """
+    try:
+        return url_guard.validate_llm_base_url(base_url)
+    except url_guard.URLRejected as exc:
+        raise ProviderURLRejected(str(exc)) from exc
+
+
+def pinned_pins(validated: url_guard.ValidatedURL) -> url_guard.Pins:
+    pins: url_guard.Pins = {}
+    if validated.addresses:
+        pins[url_guard.pin_key(validated.host, validated.port)] = validated.addresses
+    return pins
 
 
 @dataclass(frozen=True)
@@ -207,16 +239,27 @@ class OpenAiCompatibleProvider:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    def _client_(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=self.profile.base_url,
-                timeout=httpx.Timeout(
-                    self.read_timeout, connect=self.connect_timeout
-                ),
-                transport=self.transport,
-            )
-        return self._client
+    def _request_client(self) -> httpx.AsyncClient:
+        """A client pinned to the resolved addresses of the *current* base URL.
+
+        Validation happens per request (not once at construction): a base URL that
+        resolved to a public address at save time can resolve to a private one
+        later. The transport connects only to addresses validated here, keeping the
+        original hostname for the Host header and TLS SNI. Tests that inject their
+        own transport bypass the pin (their mock transport never opens a socket).
+        """
+        validated = validate_provider_base_url(self.profile.base_url)
+        if self.transport is not None:
+            transport = self.transport
+        else:
+            transport = url_guard.pinned_async_transport(pinned_pins(validated))
+        return httpx.AsyncClient(
+            base_url=self.profile.base_url,
+            timeout=httpx.Timeout(self.read_timeout, connect=self.connect_timeout),
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+        )
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -231,7 +274,6 @@ class OpenAiCompatibleProvider:
     async def _stream(
         self, messages: list[ChatMessage], *, model: str, max_tokens: int = 1024
     ) -> AsyncIterator[CompletionChunk]:
-        client = self._client_()
         body = _payload(
             messages,
             model=strip_prefix(model, self.profile),
@@ -239,9 +281,13 @@ class OpenAiCompatibleProvider:
             stream=True,
         )
         usage: tuple[int | None, int | None] = (None, None)
-        async with client.stream(
+        async with self._request_client() as client, client.stream(
             "POST", "/chat/completions", json=body, headers=self._headers()
         ) as response:
+            if 300 <= response.status_code < 400:
+                raise RuntimeError(
+                    f"{self.profile.key} redirected; redirects are refused"
+                )
             if response.status_code >= 400:
                 detail = (await response.aread()).decode(errors="replace")[:300]
                 raise RuntimeError(
@@ -278,16 +324,33 @@ class OpenAiCompatibleProvider:
             stream=False,
         )
         try:
+            validated = validate_provider_base_url(self.profile.base_url)
+        except ProviderURLRejected as exc:
+            return Completion(
+                error=f"{self.profile.key} base URL refused: {exc}", model=model
+            )
+        if self.transport is not None:
+            transport = self.transport
+        else:
+            transport = url_guard.pinned_transport(pinned_pins(validated))
+        try:
             with httpx.Client(
                 base_url=self.profile.base_url,
                 timeout=httpx.Timeout(self.read_timeout, connect=self.connect_timeout),
-                transport=self.transport,
+                transport=transport,
+                follow_redirects=False,
+                trust_env=False,
             ) as client:
                 response = client.post(
                     "/chat/completions", json=body, headers=self._headers()
                 )
         except httpx.HTTPError as exc:
             return Completion(error=f"{self.profile.key}: {exc}", model=model)
+        if 300 <= response.status_code < 400:
+            return Completion(
+                error=f"{self.profile.key} redirected; redirects are refused",
+                model=model,
+            )
         if response.status_code >= 400:
             return Completion(
                 error=f"{self.profile.key}: HTTP {response.status_code}",

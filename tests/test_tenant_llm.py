@@ -488,7 +488,10 @@ def test_without_a_fallback_a_failing_primary_degrades_to_the_handover_message(
 # --- the Anthropic adapter -------------------------------------------------
 
 
-def test_anthropic_provider_streams_text_and_usage() -> None:
+def test_anthropic_provider_streams_text_and_usage(monkeypatch) -> None:
+    from app import config
+
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
     frames = [
         'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}\n\n',
         'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}\n\n',
@@ -527,7 +530,10 @@ def test_anthropic_provider_streams_text_and_usage() -> None:
     assert sent["system"] == "sys"
 
 
-def test_anthropic_provider_completes_non_streaming() -> None:
+def test_anthropic_provider_completes_non_streaming(monkeypatch) -> None:
+    from app import config
+
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
     body = {
         "content": [{"type": "text", "text": "Answer."}],
         "model": "claude-sonnet-4-5",
@@ -548,3 +554,215 @@ def test_anthropic_provider_completes_non_streaming() -> None:
     assert completion.text == "Answer."
     assert completion.prompt_tokens == 7
     assert completion.completion_tokens == 3
+
+
+# --- SEC H2: endpoint change unbinds the BYOK key; validation fails closed ---
+
+
+def test_changing_the_custom_base_url_without_a_new_key_unbinds_the_stored_key(
+    client, tenant, vault_env, monkeypatch
+) -> None:
+    """A BYOK key is bound to the endpoint it was entered for.
+
+    Pointing the endpoint at a different base_url (or protocol) without re-entering
+    the key must erase the credential and clear selections naming custom, never
+    forward the old key to the new origin.
+    """
+    from app import config
+    from app.security import vault
+
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
+
+    def responder(record):
+        return 404, "application/json", b"{}"
+
+    with _Provider(responder) as first:
+        first_url = first.base_url
+        saved = client.put(
+            "/api/v1/settings/llm/custom",
+            json={
+                "name": "First",
+                "base_url": first_url,
+                "protocol": "openai",
+                "api_key": "sk-first-key-123456",
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        chosen = client.put(
+            "/api/v1/settings/llm",
+            json={"primary": {"provider": "custom", "model": "m1"}},
+        )
+        assert chosen.status_code == 200, chosen.text
+        assert [c["provider"] for c in client.get("/api/v1/settings/credentials").json()] == [
+            "custom"
+        ]
+
+        # Same URL, no key: the saved key stays (nothing about the binding changed).
+        same = client.put(
+            "/api/v1/settings/llm/custom",
+            json={"name": "Renamed", "base_url": first_url, "protocol": "openai"},
+        )
+        assert same.status_code == 200, same.text
+        assert [c["provider"] for c in client.get("/api/v1/settings/credentials").json()] == [
+            "custom"
+        ]
+
+        # A different URL is a different binding; use a distinct host spelling so
+        # the comparison changes even though the listener is recycled on port 8080.
+        other_url = first_url.replace("127.0.0.1", "localhost")
+        moved = client.put(
+            "/api/v1/settings/llm/custom",
+            json={"name": "Second", "base_url": other_url, "protocol": "openai"},
+        )
+        assert moved.status_code == 200, moved.text
+        assert client.get("/api/v1/settings/credentials").json() == []
+        assert moved.json()["primary"] is None
+        assert not (vault_env["dir"] / str(tenant["tenant_id"]) / "custom.age").exists()
+        assert not any(
+            "sk-first-key-123456" in (r["headers"].get("authorization") or "")
+            for r in first.records
+        )
+
+
+def test_changing_the_custom_protocol_without_a_new_key_unbinds_the_stored_key(
+    client, tenant, vault_env, monkeypatch
+) -> None:
+    from app import config
+
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
+
+    def responder(record):
+        return 404, "application/json", b"{}"
+
+    with _Provider(responder) as provider:
+        client.put(
+            "/api/v1/settings/llm/custom",
+            json={
+                "name": "OpenAI",
+                "base_url": provider.base_url,
+                "protocol": "openai",
+                "api_key": "sk-key-abcdef123456",
+            },
+        )
+        changed = client.put(
+            "/api/v1/settings/llm/custom",
+            json={"name": "Anthropic", "base_url": provider.base_url, "protocol": "anthropic"},
+        )
+    assert changed.status_code == 200, changed.text
+    assert client.get("/api/v1/settings/credentials").json() == []
+
+
+def test_a_turn_fails_closed_when_the_custom_endpoint_stops_being_public(
+    client, tenant, published_bot, vault_env, monkeypatch
+) -> None:
+    """A stored custom base_url that now points somewhere private degrades, not 500s."""
+    from app import config
+    from app.conversation import tenant_llm
+
+    # Save while the escape hatch allows the local mock server.
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
+
+    def responder(record):
+        return 404, "application/json", b"{}"
+
+    with _Provider(responder) as provider:
+        saved = client.put(
+            "/api/v1/settings/llm/custom",
+            json={"name": "Local", "base_url": provider.base_url, "protocol": "openai"},
+        )
+        assert saved.status_code == 200, saved.text
+        client.put(
+            "/api/v1/settings/llm",
+            json={"primary": {"provider": "custom", "model": "m1"}},
+        )
+
+        # Now the guard is back on (production): the stored private endpoint must
+        # fail closed — no request to the mock server.
+        monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", False)
+        from app.db.session import tenant_session
+
+        import uuid as _uuid
+
+        with tenant_session(_uuid.UUID(tenant["tenant_id"])) as session:
+            resolved = tenant_llm.resolve(
+                session,
+                _uuid.UUID(tenant["tenant_id"]),
+                {"llm": {"primary": {"provider": "custom", "model": "m1"},
+                         "custom": {"base_url": provider.base_url, "protocol": "openai"}}},
+            )
+        assert resolved is not None
+        assert resolved[0].key == "unconfigured"
+        assert provider.records == [], "the refused endpoint must not be contacted"
+
+
+def test_model_list_refuses_a_custom_endpoint_that_is_no_longer_public(
+    client, tenant, vault_env, monkeypatch
+) -> None:
+    from app import config
+
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
+
+    def responder(record):
+        return 200, "application/json", json.dumps({"data": [{"id": "m1"}]}).encode()
+
+    with _Provider(responder) as provider:
+        client.put(
+            "/api/v1/settings/llm/custom",
+            json={
+                "name": "Local",
+                "base_url": provider.base_url,
+                "protocol": "openai",
+                "api_key": "sk-local-abcdef123456",
+            },
+        )
+        seen = len(provider.records)
+        monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", False)
+        listing = client.post("/api/v1/settings/credentials/custom/models")
+    assert listing.status_code >= 400
+    assert (
+        "refused" in listing.text
+        or "not a public" in listing.text
+        or "must be https" in listing.text
+    )
+    assert len(provider.records) == seen, "no request may reach a refused endpoint"
+
+
+def test_turn_fails_closed_after_dns_rebinds_to_a_private_address(
+    client, tenant, published_bot, vault_env, monkeypatch
+) -> None:
+    """Save-time DNS is public; a later resolution returns a private IP -> refused."""
+    import socket as socket_module
+    import uuid as _uuid
+
+    from app import config
+    from app.conversation import tenant_llm
+    from app.db.session import tenant_session
+
+    monkeypatch.setattr(config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", False)
+
+    public = [(socket_module.AF_INET, socket_module.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    private = [(socket_module.AF_INET, socket_module.SOCK_STREAM, 6, "", ("10.0.0.5", 443))]
+    current = {"answers": public}
+    monkeypatch.setattr(socket_module, "getaddrinfo", lambda *a, **k: current["answers"])
+
+    saved = client.put(
+        "/api/v1/settings/llm/custom",
+        json={"name": "Public", "base_url": "https://llm.example.com/v1", "protocol": "openai"},
+    )
+    assert saved.status_code == 200, saved.text
+    chosen = client.put(
+        "/api/v1/settings/llm",
+        json={"primary": {"provider": "custom", "model": "m1"}},
+    )
+    assert chosen.status_code == 200, chosen.text
+
+    current["answers"] = private
+    with tenant_session(_uuid.UUID(tenant["tenant_id"])) as session:
+        resolved = tenant_llm.resolve(
+            session,
+            _uuid.UUID(tenant["tenant_id"]),
+            {"llm": {"primary": {"provider": "custom", "model": "m1"},
+                     "custom": {"base_url": "https://llm.example.com/v1", "protocol": "openai"}}},
+        )
+    assert resolved is not None
+    assert resolved[0].key == "unconfigured"

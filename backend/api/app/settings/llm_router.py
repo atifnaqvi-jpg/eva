@@ -11,7 +11,7 @@ Three surfaces, all admin-only:
   with the tenant's saved key. The key never leaves the server.
 
 The URL is the one tenant-supplied value that makes the server send a request, so it
-goes through the same SSRF guard as webhook URLs (``handover.webhooks.validate_url``)
+goes through the shared SSRF guard (``app.security.url_guard.validate_llm_base_url``)
 and is required to be https unless the guard is deliberately relaxed for tests.
 """
 
@@ -22,14 +22,12 @@ import json
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy import text
-from urllib.parse import urlsplit
 
 from app import config
 from app.audit.service import Action, record
 from app.auth.dependencies import RequireAdmin, ScopedSession
 from app.conversation import model_catalog, tenant_llm
-from app.handover import webhooks
-from app.security import vault
+from app.security import url_guard, vault
 from app.security.client_ip import client_ip
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -232,20 +230,8 @@ def put_llm_settings(
 def _check_base_url(base_url: str) -> str:
     """Return the validated URL or raise a 400. Same guard as tenant webhook URLs."""
     try:
-        parsed = urlsplit(base_url)
-    except ValueError:
-        raise _error("invalid_base_url", "that is not a valid URL", status.HTTP_400_BAD_REQUEST) from None
-    if parsed.scheme != "https" and not config.WEBHOOK_ALLOW_PRIVATE_HOSTS:
-        raise _error(
-            "invalid_base_url",
-            "base URL must use https",
-            status.HTTP_400_BAD_REQUEST,
-        )
-    try:
-        webhooks.validate_url(
-            base_url, resolve=True, allow_private=config.WEBHOOK_ALLOW_PRIVATE_HOSTS
-        )
-    except webhooks.WebhookURLRejected as exc:
+        url_guard.validate_llm_base_url(base_url)
+    except url_guard.URLRejected as exc:
         raise _error("invalid_base_url", str(exc), status.HTTP_400_BAD_REQUEST) from None
     return base_url
 
@@ -316,16 +302,26 @@ def put_custom_endpoint(
     base_url = _check_base_url(body.base_url.strip())
 
     block = dict(tenant_llm.llm_block(_read_settings(session, user.tenant_id)))
+    previous = block.get("custom") or {}
+    endpoint_changed = bool(previous) and (
+        previous.get("base_url") != base_url or previous.get("protocol") != protocol
+    )
+    new_key = (body.api_key or "").strip()
     block["custom"] = {"name": name, "base_url": base_url, "protocol": protocol}
     _write_llm_block(session, user.tenant_id, block)
 
-    if body.api_key is not None and body.api_key.strip():
-        api_key = body.api_key.strip()
-        if len(api_key) < 8:
+    if new_key:
+        if len(new_key) < 8:
             raise _error(
                 "invalid_api_key", "api_key is too short", status.HTTP_400_BAD_REQUEST
             )
-        _store_key(session, request, user, "custom", api_key)
+        _store_key(session, request, user, "custom", new_key)
+    elif endpoint_changed:
+        # A stored BYOK key is bound to the endpoint it was entered for. Pointing
+        # the custom endpoint at a new origin or protocol without re-entering the
+        # key must never send that key to the new endpoint: erase it (row, vault
+        # file, and any selection that used it) rather than leak it.
+        _unbind_custom_credential(session, request, user, block)
 
     record(
         session,
@@ -339,6 +335,39 @@ def put_custom_endpoint(
     )
     session.commit()
     return _response(block)
+
+
+def _unbind_custom_credential(
+    session: ScopedSession, request: Request, user: RequireAdmin, block: dict
+) -> None:
+    """Forget the stored custom key and any selection that depended on it."""
+    for slot in ("primary", "fallback"):
+        choice = block.get(slot)
+        if isinstance(choice, dict) and choice.get("provider") == "custom":
+            block[slot] = None
+    _write_llm_block(session, user.tenant_id, block)
+    rows = session.execute(
+        text(
+            "DELETE FROM api_credentials WHERE tenant_id = :t AND provider = 'custom'"
+            " RETURNING key_reference"
+        ),
+        {"t": str(user.tenant_id)},
+    ).mappings().all()
+    for row in rows:
+        try:
+            vault.delete(row["key_reference"])
+        except vault.VaultError:
+            pass
+    if rows:
+        record(
+            session,
+            tenant_id=user.tenant_id,
+            actor_user_id=user.user_id,
+            action=Action.CREDENTIAL_DELETED,
+            entity_type="api_credentials",
+            detail={"provider": "custom", "reason": "custom_endpoint_changed"},
+            ip=client_ip(request),
+        )
 
 
 @router.delete("/llm/custom", response_model=LlmSettings)

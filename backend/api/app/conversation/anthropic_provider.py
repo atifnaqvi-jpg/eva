@@ -22,6 +22,12 @@ from dataclasses import dataclass, field
 import httpx
 
 from app.conversation.llm import ChatMessage, Completion, CompletionChunk
+from app.conversation.providers import (
+    ProviderURLRejected,
+    pinned_pins,
+    validate_provider_base_url,
+)
+from app.security import url_guard
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +150,24 @@ class AnthropicProvider:
             "content-type": "application/json",
         }
 
-    def _client_(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.read_timeout, connect=self.connect_timeout),
-                transport=self.transport,
-            )
-        return self._client
+    def _request_client(self) -> httpx.AsyncClient:
+        """A client pinned to the resolved addresses of the *current* base URL.
+
+        Same rule as the OpenAI-compatible adapter: a tenant-supplied endpoint is
+        re-validated on every request because DNS is mutable, and the connect goes
+        to the validated IP with the original hostname for Host/TLS SNI.
+        """
+        validated = validate_provider_base_url(self.base_url)
+        if self.transport is not None:
+            transport = self.transport
+        else:
+            transport = url_guard.pinned_async_transport(pinned_pins(validated))
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(self.read_timeout, connect=self.connect_timeout),
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+        )
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -170,7 +187,6 @@ class AnthropicProvider:
     async def _stream(
         self, messages: list[ChatMessage], *, model: str, max_tokens: int = 1024
     ) -> AsyncIterator[CompletionChunk]:
-        client = self._client_()
         body = _payload(
             messages,
             model=self._bare(model),
@@ -179,9 +195,11 @@ class AnthropicProvider:
         )
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
-        async with client.stream(
+        async with self._request_client() as client, client.stream(
             "POST", _url(self.base_url, "/messages"), json=body, headers=self._headers()
         ) as response:
+            if 300 <= response.status_code < 400:
+                raise RuntimeError(f"{self.key} redirected; redirects are refused")
             if response.status_code >= 400:
                 detail = (await response.aread()).decode(errors="replace")[:300]
                 raise RuntimeError(
@@ -217,9 +235,21 @@ class AnthropicProvider:
             messages, model=self._bare(model), max_tokens=max_tokens, stream=False
         )
         try:
+            validated = validate_provider_base_url(self.base_url)
+        except ProviderURLRejected as exc:
+            return Completion(
+                error=f"{self.key} base URL refused: {exc}", model=model
+            )
+        if self.transport is not None:
+            transport = self.transport
+        else:
+            transport = url_guard.pinned_transport(pinned_pins(validated))
+        try:
             with httpx.Client(
                 timeout=httpx.Timeout(self.read_timeout, connect=self.connect_timeout),
-                transport=self.transport,
+                transport=transport,
+                follow_redirects=False,
+                trust_env=False,
             ) as client:
                 response = client.post(
                     _url(self.base_url, "/messages"),
@@ -228,6 +258,10 @@ class AnthropicProvider:
                 )
         except httpx.HTTPError as exc:
             return Completion(error=f"{self.key}: {exc}", model=model)
+        if 300 <= response.status_code < 400:
+            return Completion(
+                error=f"{self.key} redirected; redirects are refused", model=model
+            )
         if response.status_code >= 400:
             return Completion(
                 error=f"{self.key}: HTTP {response.status_code}", model=model

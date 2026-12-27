@@ -194,6 +194,37 @@ def pinned_stream(validated: ValidatedURL, *, timeout: float | None = None) -> s
     raise last_error
 
 
+# Ports allowed on a custom LLM base URL. Same shape as webhooks: an HTTPS
+# endpoint on the usual ports, not an arbitrary-port prober.
+LLM_ALLOWED_PORTS = ALLOWED_PORTS
+
+
+def validate_llm_base_url(url: str) -> ValidatedURL:
+    """Validate a tenant's custom LLM base URL for an outbound provider request.
+
+    Required to be ``https`` unless the operator escape hatch
+    (``config.WEBHOOK_ALLOW_PRIVATE_HOSTS``) is explicitly set. Every resolved
+    address must be globally routable; the returned addresses are what the caller
+    must pin the connection to.
+    """
+    from app import config
+
+    allow_private = config.WEBHOOK_ALLOW_PRIVATE_HOSTS
+    if not allow_private:
+        try:
+            scheme = urlsplit(url).scheme
+        except ValueError:
+            scheme = ""
+        if scheme != "https":
+            raise URLRejected("url must be https")
+    return validate_url(
+        url,
+        resolve=True,
+        allow_private=allow_private,
+        allowed_ports=None if allow_private else LLM_ALLOWED_PORTS,
+    )
+
+
 PinKey = tuple[str, int]
 Pins = dict[PinKey, tuple[str, ...]]
 
@@ -269,9 +300,64 @@ def pinned_async_transport(pins: Pins) -> httpx.AsyncHTTPTransport:
     return transport
 
 
+class PinnedBackend(httpcore.SyncBackend):
+    """Sync counterpart of :class:`PinnedAsyncBackend` (``complete()``/model list)."""
+
+    def __init__(self, pins: Pins, inner: httpcore.SyncBackend | None = None) -> None:
+        self._pins = pins
+        self._inner = inner or httpcore.SyncBackend()
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object | None = None,
+    ) -> httpcore.NetworkStream:
+        addresses = self._pins.get(pin_key(host, port))
+        if not addresses:
+            raise httpcore.ConnectError(f"no validated address for {host}:{port}")
+        last_error: Exception | None = None
+        for address in addresses:
+            try:
+                return self._inner.connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,  # type: ignore[arg-type]
+                )
+            except Exception as exc:  # noqa: BLE001 - try the next validated IP
+                last_error = exc
+        raise httpcore.ConnectError(
+            f"could not connect to a validated address for {host}:{port}"
+        ) from last_error
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: object | None = None,
+    ) -> httpcore.NetworkStream:
+        raise httpcore.ConnectError("unix sockets are not a valid outbound target")
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+def pinned_transport(pins: Pins) -> httpx.HTTPTransport:
+    """Sync counterpart of :func:`pinned_async_transport`."""
+    transport = httpx.HTTPTransport(verify=True, trust_env=False, retries=0)
+    transport._pool._network_backend = PinnedBackend(pins)  # type: ignore[attr-defined]
+    return transport
+
+
 __all__ = [
     "ALLOWED_PORTS",
+    "LLM_ALLOWED_PORTS",
     "PinnedAsyncBackend",
+    "PinnedBackend",
     "Pins",
     "URLRejected",
     "ValidatedURL",
@@ -280,6 +366,8 @@ __all__ = [
     "pin_key",
     "pinned_async_transport",
     "pinned_stream",
+    "pinned_transport",
     "resolve_host",
+    "validate_llm_base_url",
     "validate_url",
 ]
