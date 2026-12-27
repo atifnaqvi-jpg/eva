@@ -203,6 +203,8 @@ services:
       EVA_DOMAIN: ${EVA_DOMAIN:-:80}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Static demo sites (Live Wire Crew, /demo/live-wire-crew/). Read-only: Caddy only serves.
+      - ./demo-site:/srv/demo-site:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

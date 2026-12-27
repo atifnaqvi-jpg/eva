@@ -40,6 +40,14 @@ handle /widget/* {
 reverse_proxy api:8000
 }
 
+# Live Wire Crew demo site (static, /demo/live-wire-crew/). Declared BEFORE the
+# /demo/* proxy below: Caddy matches handlers in order, so a later block would never
+# be reached. handle_path strips the prefix; root is the mount added in compose.
+handle_path /demo/live-wire-crew/* {
+root * /srv/demo-site
+file_server
+}
+
 handle /demo/* {
 reverse_proxy api:8000
 }
