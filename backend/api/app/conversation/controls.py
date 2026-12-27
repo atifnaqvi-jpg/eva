@@ -49,6 +49,10 @@ TENANT_REQUESTS_PER_MINUTE = 120
 # request, not to police shared addresses.
 IP_REQUESTS_PER_MINUTE = 60
 USER_REQUESTS_PER_MINUTE = 60
+# Pre-authentication limits (M5): login and registration run before there is a
+# tenant_id or user_id to key on, so these use their own narrow scopes.
+AUTH_IP_REQUESTS_PER_MINUTE = 20
+AUTH_EMAIL_REQUESTS_PER_MINUTE = 10
 
 _WINDOW_SECONDS = 60.0
 
@@ -61,6 +65,8 @@ class RateLimiter:
     tenant_limit: int = TENANT_REQUESTS_PER_MINUTE
     ip_limit: int = IP_REQUESTS_PER_MINUTE
     user_limit: int = USER_REQUESTS_PER_MINUTE
+    auth_ip_limit: int = AUTH_IP_REQUESTS_PER_MINUTE
+    auth_email_limit: int = AUTH_EMAIL_REQUESTS_PER_MINUTE
     window_seconds: float = _WINDOW_SECONDS
     _counts: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _window_start: dict[tuple[str, str], float] = field(
@@ -142,6 +148,45 @@ class RateLimiter:
                 "user_rate_limited",
                 retry_after=int(self.window_seconds),
                 remaining=left,
+            )
+
+    def check_auth(self, *, ip: str | None = None, email: str | None = None) -> None:
+        """Pre-authentication limits for login and registration (M5).
+
+        There is no tenant or user identity yet, so keying on either would be an
+        invented value. The two scopes answer different attacks: ``auth_email``
+        throttles password guessing against one account, and ``auth_ip`` throttles a
+        script trying many addresses or mass registrations from one host. The email
+        is normalised so a different case cannot mint a fresh bucket.
+
+        Both scopes are counted even when one has already tripped, matching
+        ``check``: the IP bucket must see the whole burst, not what is left after an
+        account bucket stopped it.
+        """
+        normalized = email.strip().lower() if email else None
+        now = time.monotonic()
+        with self._lock:
+            ip_ok, ip_left = (
+                self._hit("auth_ip", ip, self.auth_ip_limit, now)
+                if ip
+                else (True, 0)
+            )
+            email_ok, email_left = (
+                self._hit("auth_email", normalized, self.auth_email_limit, now)
+                if normalized
+                else (True, 0)
+            )
+        if not email_ok:
+            raise RateLimited(
+                "auth_email_rate_limited",
+                retry_after=int(self.window_seconds),
+                remaining=email_left,
+            )
+        if ip is not None and not ip_ok:
+            raise RateLimited(
+                "auth_ip_rate_limited",
+                retry_after=int(self.window_seconds),
+                remaining=ip_left,
             )
 
     def reset(self) -> None:
