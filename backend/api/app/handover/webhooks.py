@@ -22,11 +22,16 @@ never turn into an error they see or a lost handover row.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import logging
+import queue
 import secrets
+import socket
 import threading
 import time
 import urllib.error
@@ -55,6 +60,14 @@ TIMEOUT_SECONDS = 10.0
 # Ports allowed on an outbound webhook. A webhook is an HTTP endpoint; permitting
 # arbitrary ports invites SMTP/Redis/Postgres probing from inside the network.
 ALLOWED_PORTS = frozenset({80, 443, 8080, 8443})
+
+# Off-request-path delivery is best-effort. A fixed worker count stops a burst of
+# slow tenant endpoints from creating a thread per event, and the bounded backlog
+# keeps memory use flat. Admission also reserves a per-tenant slot so one tenant
+# cannot fill the queue and starve every other tenant.
+MAX_DELIVERY_WORKERS = 4
+MAX_DELIVERY_BACKLOG = 100
+MAX_DELIVERIES_PER_TENANT = 2
 
 
 class WebhookURLRejected(ValueError):
@@ -122,6 +135,20 @@ def verify(
     return hmac.compare_digest(expected, signature)
 
 
+def _validated_url(
+    url: str, *, resolve: bool = True, allow_private: bool = False
+) -> url_guard.ValidatedURL:
+    try:
+        return url_guard.validate_url(
+            url,
+            resolve=resolve,
+            allow_private=allow_private,
+            allowed_ports=ALLOWED_PORTS,
+        )
+    except url_guard.URLRejected as exc:
+        raise WebhookURLRejected(str(exc)) from exc
+
+
 def validate_url(url: str, *, resolve: bool = True, allow_private: bool = False) -> str:
     """Return the URL, or raise ``WebhookURLRejected`` with a reason.
 
@@ -138,16 +165,90 @@ def validate_url(url: str, *, resolve: bool = True, allow_private: bool = False)
     disables the SSRF guard and must never be set in a deployment that accepts
     tenant-supplied webhook URLs.
     """
-    try:
-        url_guard.validate_url(
-            url,
-            resolve=resolve,
-            allow_private=allow_private,
-            allowed_ports=ALLOWED_PORTS,
-        )
-    except url_guard.URLRejected as exc:
-        raise WebhookURLRejected(str(exc)) from exc
+    _validated_url(url, resolve=resolve, allow_private=allow_private)
     return url
+
+
+def _same_address(peer: str, expected: str) -> bool:
+    try:
+        return ipaddress.ip_address(peer.split("%", 1)[0]) == ipaddress.ip_address(expected)
+    except ValueError:
+        return False
+
+
+def _connect_validated(
+    validated: url_guard.ValidatedURL, address: str, *, timeout: float
+) -> socket.socket:
+    """Connect to one validated IP and confirm the connected peer before sending."""
+    ip = ipaddress.ip_address(address)
+    sock = socket.socket(
+        socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM
+    )
+    sock.settimeout(timeout)
+    try:
+        sock.connect((address, validated.port))
+        peer = sock.getpeername()[0]
+        if not _same_address(peer, address):
+            raise OSError(
+                f"connected peer {peer} does not match validated address {address}"
+            )
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _http_connection_class(validated: url_guard.ValidatedURL, address: str):
+    class _Connection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            timeout = (
+                self.timeout
+                if isinstance(self.timeout, (int, float))
+                else TIMEOUT_SECONDS
+            )
+            self.sock = _connect_validated(validated, address, timeout=timeout)
+
+    return _Connection
+
+
+def _https_connection_class(validated: url_guard.ValidatedURL, address: str):
+    class _Connection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            timeout = (
+                self.timeout
+                if isinstance(self.timeout, (int, float))
+                else TIMEOUT_SECONDS
+            )
+            sock = _connect_validated(validated, address, timeout=timeout)
+            try:
+                # Original hostname stays for TLS SNI and certificate verification
+                # even though the TCP socket went to a validated IP literal.
+                self.sock = self._context.wrap_socket(
+                    sock, server_hostname=validated.host
+                )
+            except BaseException:
+                sock.close()
+                raise
+
+    return _Connection
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, validated: url_guard.ValidatedURL, address: str) -> None:
+        super().__init__()
+        self._connection = _http_connection_class(validated, address)
+
+    def http_open(self, req):  # noqa: ANN001, ANN201 - urllib handler signature
+        return self.do_open(self._connection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, validated: url_guard.ValidatedURL, address: str) -> None:
+        super().__init__()
+        self._connection = _https_connection_class(validated, address)
+
+    def https_open(self, req):  # noqa: ANN001, ANN201 - urllib handler signature
+        return self.do_open(self._connection, req, context=self._context)
 
 
 def deliver(
@@ -165,7 +266,7 @@ def deliver(
     ``vault._path_for``).
     """
     try:
-        validate_url(url, allow_private=allow_private)
+        validated = _validated_url(url, allow_private=allow_private)
     except WebhookURLRejected as exc:
         logger.warning("webhook %s refused before send: %s", url, exc)
         return Delivery(ok=False, detail=f"rejected: {exc}")
@@ -191,16 +292,33 @@ def deliver(
         def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
             return None
 
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
-            return Delivery(ok=True, status=response.status, detail=f"HTTP {response.status}")
-    except urllib.error.HTTPError as exc:
-        # A 3xx arrives here too once redirect handling is disabled; distinguishing
-        # it from a genuine 5xx matters when debugging a tenant's endpoint.
-        return Delivery(ok=False, status=exc.code, detail=f"HTTP {exc.code}")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        return Delivery(ok=False, detail=f"{type(exc).__name__}: {exc}")
+    last_error: Exception | None = None
+    for address in validated.addresses:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirect,
+            _PinnedHTTPHandler(validated, address),
+            _PinnedHTTPSHandler(validated, address),
+        )
+        try:
+            with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+                return Delivery(
+                    ok=True,
+                    status=response.status,
+                    detail=f"HTTP {response.status}",
+                )
+        except urllib.error.HTTPError as exc:
+            # A 3xx arrives here too once redirect handling is disabled; distinguishing
+            # it from a genuine 5xx matters when debugging a tenant's endpoint.
+            return Delivery(ok=False, status=exc.code, detail=f"HTTP {exc.code}")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            # Connection-level failure to one validated address: fail over to the
+            # next IP from the same resolution, never re-resolve the hostname.
+            last_error = exc
+            continue
+    if last_error is None:
+        return Delivery(ok=False, detail="rejected: no validated address")
+    return Delivery(ok=False, detail=f"{type(last_error).__name__}: {last_error}")
 
 
 def active_for(session, *, tenant_id: uuid.UUID, event: str) -> list[dict]:
@@ -257,6 +375,151 @@ def emit(
     return results
 
 
+@dataclass(frozen=True)
+class _DeliveryJob:
+    tenant_id: uuid.UUID
+    event: str
+    payload: dict
+    allow_private: bool
+    context: contextvars.Context
+
+
+def _deliver_job(job: _DeliveryJob) -> None:
+    from app.db import session as db_session
+
+    with db_session.tenant_session(job.tenant_id) as own:
+        try:
+            emit(
+                own,
+                tenant_id=job.tenant_id,
+                event=job.event,
+                payload=job.payload,
+                allow_private=job.allow_private,
+            )
+        except Exception:  # noqa: BLE001 - a webhook never fails the caller
+            logger.exception("webhook emission failed for %s", job.event)
+
+
+class WebhookDeliveryPool:
+    """Bounded daemon-worker pool with bounded queue and per-tenant admission.
+
+    One job reserves one slot for its tenant until the job finishes, so a tenant
+    with many slow endpoints cannot occupy the whole queue and starve others.
+    Refusals are dropped with a warning rather than blocking the request path:
+    webhook delivery is best-effort and must never delay the visitor.
+    """
+
+    def __init__(
+        self,
+        *,
+        workers: int = MAX_DELIVERY_WORKERS,
+        max_backlog: int = MAX_DELIVERY_BACKLOG,
+        max_per_tenant: int = MAX_DELIVERIES_PER_TENANT,
+    ) -> None:
+        self._workers = max(1, int(workers))
+        self._max_backlog = max(1, int(max_backlog))
+        self._max_per_tenant = max(1, int(max_per_tenant))
+        self._queue: queue.Queue[_DeliveryJob | None] = queue.Queue(
+            maxsize=self._max_backlog
+        )
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._reserved: dict[uuid.UUID, int] = {}
+        self._stopping = False
+
+    def _start_workers_locked(self) -> None:
+        if self._threads or self._stopping:
+            return
+        for index in range(self._workers):
+            thread = threading.Thread(
+                target=self._run_worker,
+                name=f"webhook-worker-{index}",
+                daemon=True,
+            )
+            self._threads.append(thread)
+            thread.start()
+
+    def submit(self, job: _DeliveryJob) -> bool:
+        with self._lock:
+            self._start_workers_locked()
+            if self._stopping:
+                logger.warning(
+                    "webhook delivery dropped: pool stopping tenant=%s event=%s",
+                    job.tenant_id,
+                    job.event,
+                )
+                return False
+            reserved = self._reserved.get(job.tenant_id, 0)
+            if reserved >= self._max_per_tenant:
+                logger.warning(
+                    "webhook delivery dropped: tenant cap reached tenant=%s event=%s",
+                    job.tenant_id,
+                    job.event,
+                )
+                return False
+            self._reserved[job.tenant_id] = reserved + 1
+            try:
+                self._queue.put_nowait(job)
+            except queue.Full:
+                if reserved:
+                    self._reserved[job.tenant_id] = reserved
+                else:
+                    self._reserved.pop(job.tenant_id, None)
+                logger.warning(
+                    "webhook delivery dropped: queue full tenant=%s event=%s",
+                    job.tenant_id,
+                    job.event,
+                )
+                return False
+            return True
+
+    def _release(self, tenant_id: uuid.UUID) -> None:
+        with self._lock:
+            count = self._reserved.get(tenant_id, 0) - 1
+            if count <= 0:
+                self._reserved.pop(tenant_id, None)
+            else:
+                self._reserved[tenant_id] = count
+
+    def _run_worker(self) -> None:
+        while True:
+            try:
+                job = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._stopping:
+                    return
+                continue
+            try:
+                if job is not None:
+                    job.context.run(_deliver_job, job)
+            except Exception:  # noqa: BLE001 - a worker must not die on one job
+                logger.exception("webhook delivery worker failed")
+            finally:
+                self._queue.task_done()
+                if job is not None:
+                    self._release(job.tenant_id)
+
+    def shutdown(self, *, timeout: float = 1.0) -> None:
+        with self._lock:
+            self._stopping = True
+            threads = list(self._threads)
+        for thread in threads:
+            thread.join(timeout)
+
+
+_pool_lock = threading.Lock()
+_delivery_pool: WebhookDeliveryPool | None = None
+
+
+def _get_delivery_pool() -> WebhookDeliveryPool:
+    global _delivery_pool
+    if _delivery_pool is None:
+        with _pool_lock:
+            if _delivery_pool is None:
+                _delivery_pool = WebhookDeliveryPool()
+    return _delivery_pool
+
+
 def emit_async(
     *,
     tenant_id: uuid.UUID,
@@ -268,27 +531,18 @@ def emit_async(
 
     Same shape as ``widget._notify`` and for the same reason: the visitor has already
     been answered, and a tenant endpoint that hangs for the full timeout must not
-    hold their connection open. The thread opens its own session because the
-    caller's session is closed when its request returns.
+    hold their connection open. The job opens its own session because the caller's
+    session is closed when its request returns.
+
+    OPS-01: same reason as `widget._notify` — a worker thread starts with an empty
+    context, and the emission line belongs to the conversation that caused it, so
+    the request's log context is captured here and entered for the job.
     """
-    from app.db import session as db_session
-
-    def _work() -> None:
-        with db_session.tenant_session(tenant_id) as own:
-            try:
-                emit(
-                    own,
-                    tenant_id=tenant_id,
-                    event=event,
-                    payload=payload,
-                    allow_private=allow_private,
-                )
-            except Exception:  # noqa: BLE001 - a webhook never fails the caller
-                logger.exception("webhook emission failed for %s", event)
-
-    # OPS-01: same reason as `widget._notify` — a fresh thread starts with an empty
-    # context, and the emission line belongs to the conversation that caused it.
-    context = obs_logs.snapshot()
-    threading.Thread(
-        target=lambda: context.run(_work), name=f"webhook-{event}", daemon=True
-    ).start()
+    job = _DeliveryJob(
+        tenant_id=tenant_id,
+        event=event,
+        payload=payload,
+        allow_private=allow_private,
+        context=obs_logs.snapshot(),
+    )
+    _get_delivery_pool().submit(job)
