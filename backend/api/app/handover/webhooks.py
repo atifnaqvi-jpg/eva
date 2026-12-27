@@ -24,20 +24,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import ipaddress
 import json
 import logging
 import secrets
-import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from urllib.parse import urlsplit
 
 from app.observability import logs as obs_logs
+from app.security import url_guard
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +125,10 @@ def verify(
 def validate_url(url: str, *, resolve: bool = True, allow_private: bool = False) -> str:
     """Return the URL, or raise ``WebhookURLRejected`` with a reason.
 
+    Delegates to ``app.security.url_guard`` (S5) so the webhook, the crawler and
+    the custom LLM endpoint share one rule set: ``is_global`` addresses only, with
+    CGNAT/tailnet ``100.64.0.0/10`` and NAT64 ``64:ff9b::/96`` refused explicitly.
+
     ``resolve=False`` skips DNS (used at creation time, where a transient resolver
     failure should not reject a legitimate endpoint), but every *send* resolves.
 
@@ -136,59 +138,15 @@ def validate_url(url: str, *, resolve: bool = True, allow_private: bool = False)
     disables the SSRF guard and must never be set in a deployment that accepts
     tenant-supplied webhook URLs.
     """
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https"):
-        raise WebhookURLRejected("url must be http or https")
-    if not parts.hostname:
-        raise WebhookURLRejected("url must include a host")
-    if parts.username or parts.password:
-        raise WebhookURLRejected("url must not embed credentials")
-
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    if port not in ALLOWED_PORTS:
-        raise WebhookURLRejected(f"port {port} is not allowed")
-
-    host = parts.hostname
-    # A literal IP is checked directly; a name is resolved and every answer checked,
-    # because a name with one public and one private A record would otherwise pass.
-    if resolve:
-        try:
-            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-        except socket.gaierror as exc:
-            raise WebhookURLRejected(f"could not resolve host: {exc}") from exc
-        addresses = {info[4][0] for info in infos}
-    else:
-        # Creation time. An IP literal is still classified here — a name cannot be
-        # judged without resolving, but a literal needs no DNS to be known bad, and
-        # skipping it would let `http://169.254.169.254/` be stored. A hostname is
-        # left to the send path, which resolves and re-checks every answer.
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            addresses = set()
-        else:
-            addresses = {host}
-
-    if allow_private:
-        return url
-
-    for address in addresses:
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            raise WebhookURLRejected(f"unparsable address: {address}") from None
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            # Blocks the metadata service, the compose network (postgres, redis, the
-            # api itself) and localhost. This is the guard that makes a tenant-supplied
-            # URL safe to fetch.
-            raise WebhookURLRejected(f"address {ip} is not a public address")
+    try:
+        url_guard.validate_url(
+            url,
+            resolve=resolve,
+            allow_private=allow_private,
+            allowed_ports=ALLOWED_PORTS,
+        )
+    except url_guard.URLRejected as exc:
+        raise WebhookURLRejected(str(exc)) from exc
     return url
 
 
