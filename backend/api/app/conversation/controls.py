@@ -91,7 +91,7 @@ class RateLimiter:
         self,
         *,
         tenant_id: UUID,
-        visitor_session_id: str,
+        visitor_session_id: str | None = None,
         ip: str | None = None,
     ) -> None:
         """Raise ``RateLimited`` if any scope is over its limit (R36, SEC-02).
@@ -102,15 +102,21 @@ class RateLimiter:
 
         The IP scope is what makes the visitor scope non-gameable: a script can send
         a fresh ``visitor_session_id`` every request, but it cannot shed its address.
+        ``visitor_session_id=None`` skips the visitor scope for routes that have no
+        visitor identity yet (minting a widget session applies IP and tenant only).
         """
         now = time.monotonic()
         with self._lock:
             tenant_ok, tenant_left = self._hit(
                 "tenant", str(tenant_id), self.tenant_limit, now
             )
-            visitor_ok, visitor_left = self._hit(
-                "visitor", f"{tenant_id}:{visitor_session_id}",
-                self.visitor_limit, now,
+            visitor_ok, visitor_left = (
+                self._hit(
+                    "visitor", f"{tenant_id}:{visitor_session_id}",
+                    self.visitor_limit, now,
+                )
+                if visitor_session_id is not None
+                else (True, 0)
             )
             ip_ok, ip_left = (
                 self._hit("ip", ip, self.ip_limit, now) if ip else (True, 0)

@@ -175,16 +175,21 @@ def _allowed_domains(session, *, tenant_id: uuid.UUID, bot_id: uuid.UUID) -> lis
     )
 
 
-def _rate_limit(token: tokens.WidgetToken, request: Request, visitor_session_id: str) -> None:
+def _rate_limit(
+    tenant_id: uuid.UUID,
+    request: Request,
+    visitor_session_id: str | None = None,
+) -> None:
     """Apply the widget rate limits, or raise the ``RateLimited`` HTTP error.
 
     One helper for every widget route: a limit that each handler re-derives is a
     limit that the next handler gets wrong — which is exactly how the upload route
-    shipped unlimited the first time.
+    shipped unlimited the first time. Routes with no visitor identity yet (minting
+    a session) pass no visitor id and get the IP and tenant scopes.
     """
     try:
         controls.limiter().check(
-            tenant_id=token.tenant_id,
+            tenant_id=tenant_id,
             visitor_session_id=visitor_session_id,
             ip=client_ip(request),
         )
@@ -295,6 +300,10 @@ def create_session(
     origin = request.headers.get("origin")
     bot = _bot_for_public_id(body.bot_public_id)
 
+    # A session mint costs no row, but it is still an unauthenticated entry point:
+    # bound one IP and one tenant before the domain/settings reads.
+    _rate_limit(bot["tenant_id"], request)
+
     with db_session.tenant_session(bot["tenant_id"]) as session:
         allowed = _allowed_domains(
             session, tenant_id=bot["tenant_id"], bot_id=bot["id"]
@@ -345,6 +354,7 @@ def start_conversation(
     """Open a conversation. The visitor's first act, so this is where a row appears."""
     token = _verify_token(authorization)
     _check_origin(token, request)
+    _rate_limit(token.tenant_id, request, body.visitor_session_id)
     with db_session.tenant_session(token.tenant_id) as session:
         row = session.execute(
             text(
@@ -479,7 +489,7 @@ def append_after_handover(
     """
     token = _verify_token(authorization)
     conversation = _conversation_for(token, request, conversation_id)
-    _rate_limit(token, request, conversation["visitor_session_id"])
+    _rate_limit(token.tenant_id, request, conversation["visitor_session_id"])
 
     if conversation["status"] == "closed":
         raise _deny("conversation_closed", "this conversation has ended")
@@ -535,7 +545,7 @@ def request_handover(
 
     token = _verify_token(authorization)
     conversation = _conversation_for(token, request, conversation_id)
-    _rate_limit(token, request, conversation["visitor_session_id"])
+    _rate_limit(token.tenant_id, request, conversation["visitor_session_id"])
 
     email = _valid_email(body.email)
     if email is None:
@@ -546,7 +556,7 @@ def request_handover(
         )
 
     with db_session.tenant_session(token.tenant_id) as session:
-        handover_id = handover_service.open_handover(
+        handover_id, created = handover_service.open_handover_with_status(
             session,
             tenant_id=token.tenant_id,
             conversation_id=conversation["id"],
@@ -571,13 +581,14 @@ def request_handover(
             )
             session.commit()
 
-        _notify(
-            session,
-            tenant_id=token.tenant_id,
-            conversation_id=conversation["id"],
-            handover_id=handover_id,
-            reason="explicit",
-        )
+        if created:
+            _notify(
+                session,
+                tenant_id=token.tenant_id,
+                conversation_id=conversation["id"],
+                handover_id=handover_id,
+                reason="explicit",
+            )
 
     return HandoverResponse(
         handover_id=str(handover_id), status="handed_over", reason="explicit"
@@ -676,7 +687,7 @@ def submit_feedback(
     with db_session.tenant_session(token.tenant_id) as session:
         row = session.execute(
             text(
-                "SELECT m.id, m.role FROM messages m"
+                "SELECT m.id, m.role, c.visitor_session_id FROM messages m"
                 " JOIN conversations c ON c.id = m.conversation_id"
                 " WHERE m.id = :id AND m.tenant_id = :tenant_id"
                 " AND c.bot_id = :bot_id"
@@ -687,6 +698,11 @@ def submit_feedback(
                 "bot_id": str(token.bot_id),
             },
         ).mappings().first()
+        # Resolve the visitor from the message's conversation so the visitor scope
+        # is counted too; a missing message still hits the IP and tenant scopes.
+        _rate_limit(
+            token.tenant_id, request, row["visitor_session_id"] if row else None
+        )
         if row is None:
             raise _deny("message_not_found", "unknown message", status.HTTP_404_NOT_FOUND)
         if row["role"] != "assistant":
@@ -695,22 +711,37 @@ def submit_feedback(
                 "only assistant messages can be rated",
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
             )
-        session.execute(
-            text("DELETE FROM feedback WHERE message_id = :id AND tenant_id = :tenant_id"),
-            {"id": str(mid), "tenant_id": str(token.tenant_id)},
-        )
-        feedback_id = session.execute(
+        existing = session.execute(
             text(
-                "INSERT INTO feedback (tenant_id, message_id, rating, comment)"
-                " VALUES (:tenant_id, :message_id, :rating, :comment) RETURNING id"
+                "SELECT id, rating, comment FROM feedback"
+                " WHERE message_id = :id AND tenant_id = :tenant_id"
+                " ORDER BY created_at DESC LIMIT 1"
             ),
-            {
-                "tenant_id": str(token.tenant_id),
-                "message_id": str(mid),
-                "rating": parsed.rating,
-                "comment": parsed.comment,
-            },
-        ).scalar_one()
+            {"id": str(mid), "tenant_id": str(token.tenant_id)},
+        ).mappings().first()
+        if (
+            existing is not None
+            and existing["rating"] == parsed.rating
+            and existing["comment"] == parsed.comment
+        ):
+            feedback_id = existing["id"]
+        else:
+            session.execute(
+                text("DELETE FROM feedback WHERE message_id = :id AND tenant_id = :tenant_id"),
+                {"id": str(mid), "tenant_id": str(token.tenant_id)},
+            )
+            feedback_id = session.execute(
+                text(
+                    "INSERT INTO feedback (tenant_id, message_id, rating, comment)"
+                    " VALUES (:tenant_id, :message_id, :rating, :comment) RETURNING id"
+                ),
+                {
+                    "tenant_id": str(token.tenant_id),
+                    "message_id": str(mid),
+                    "rating": parsed.rating,
+                    "comment": parsed.comment,
+                },
+            ).scalar_one()
 
         # HAND-01's third trigger. A thumbs-down is the visitor saying the answer
         # was wrong, which is exactly the signal an owner wants; whether it opens a
@@ -734,7 +765,7 @@ def submit_feedback(
             if owner is not None and handover_policy.settings(owner["settings"])[
                 "notify_on_negative_feedback"
             ]:
-                hid = handover_service.open_handover(
+                hid, created = handover_service.open_handover_with_status(
                     session,
                     tenant_id=token.tenant_id,
                     conversation_id=owner["conversation_id"],
@@ -748,13 +779,14 @@ def submit_feedback(
                     # otherwise the notification has nobody to reply to.
                     "requires_contact": not owner["visitor_email"],
                 }
-                _notify(
-                    session,
-                    tenant_id=token.tenant_id,
-                    conversation_id=owner["conversation_id"],
-                    handover_id=hid,
-                    reason="negative_feedback",
-                )
+                if created:
+                    _notify(
+                        session,
+                        tenant_id=token.tenant_id,
+                        conversation_id=owner["conversation_id"],
+                        handover_id=hid,
+                        reason="negative_feedback",
+                    )
         session.commit()
     return {
         "id": str(feedback_id),
@@ -801,7 +833,7 @@ async def upload_file(
     # that buffers 5 MB before deciding to refuse is a memory amplifier as well as a
     # storage one. Same visitor budget as a turn, deliberately — it is one abuse
     # budget per visitor, not one per endpoint.
-    _rate_limit(token, request, row["visitor_session_id"])
+    _rate_limit(token.tenant_id, request, row["visitor_session_id"])
 
     payload = bytearray()
     async for chunk in request.stream():
