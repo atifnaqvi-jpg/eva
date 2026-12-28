@@ -486,10 +486,13 @@ def _content_hash(text: str) -> str:
 # --- crawl (KNOW-05) -------------------------------------------------------
 
 
+CRAWL_SCHEDULES = ("manual", "daily", "weekly", "monthly")
+
+
 def create_crawl_source(
     session: Session, tenant_id: UUID, *, url: str, schedule: str = "weekly"
 ) -> UUID:
-    if schedule not in ("manual", "daily", "weekly", "monthly"):
+    if schedule not in CRAWL_SCHEDULES:
         raise ValueError(f"unsupported crawl schedule: {schedule}")
     import json
 

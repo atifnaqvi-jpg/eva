@@ -27,6 +27,7 @@ from app.retrieval import pipeline as retrieval
 from app.retrieval import rerank
 from app.retrieval.embedding import default_embedder
 from app.retrieval.priority import source_weights
+from app.security import url_guard
 from app.security.client_ip import client_ip
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
@@ -220,6 +221,26 @@ def create_faq(user: RequireAdmin, session: ScopedSession, body: FaqRequest) -> 
 
 @router.post("/crawls", status_code=status.HTTP_202_ACCEPTED)
 def create_crawl(user: RequireAdmin, session: ScopedSession, body: CrawlRequest) -> dict[str, str]:
+    if body.schedule not in knowledge.CRAWL_SCHEDULES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error": {
+                    "code": "invalid_schedule",
+                    "message": f"unsupported crawl schedule: {body.schedule}",
+                }
+            },
+        )
+    # Refuse a non-public target at submit, not only in the worker. The worker
+    # still validates (defence in depth, H1), but a 202 would tell the admin
+    # "Crawl started" for a URL that can never be fetched.
+    try:
+        url_guard.validate_url(body.url, allow_private=False, allowed_ports=None)
+    except url_guard.URLRejected as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"error": {"code": "url_rejected", "message": str(exc)}},
+        ) from exc
     try:
         source_id = knowledge.create_crawl_source(
             session, user.tenant_id, url=body.url, schedule=body.schedule
