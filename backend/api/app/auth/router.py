@@ -136,6 +136,11 @@ def register(payload: RegisterRequest, request: Request, response: Response) -> 
 def login_endpoint(
     payload: LoginRequest, request: Request, response: Response
 ) -> SessionResponse:
+    if not payload.email.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"error": {"code": "invalid_email", "message": "email is required"}},
+        )
     _rate_limit_auth(request, email=payload.email)
     try:
         identity, token = login(

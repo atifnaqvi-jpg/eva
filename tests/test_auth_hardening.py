@@ -365,3 +365,35 @@ def test_changing_the_password_still_revokes_the_other_sessions(
             (body["user_id"],),
         ).fetchone()[0]
     assert live == 1
+
+
+def test_empty_email_attempts_share_a_sentinel_email_bucket(app, monkeypatch) -> None:
+    """An empty email must still consume auth_email (it used to skip the bucket)."""
+    from app.conversation import controls
+
+    fresh = controls.RateLimiter()
+    fresh.auth_email_limit = 2
+    fresh.auth_ip_limit = 100
+
+    fresh.check_auth(ip="203.0.113.77", email="")
+    fresh.check_auth(ip="203.0.113.78", email="   ")
+    with pytest.raises(controls.RateLimited) as exc:
+        fresh.check_auth(ip="203.0.113.79", email="")
+    assert exc.value.code == "auth_email_rate_limited"
+
+
+def test_empty_email_login_returns_422_before_limit_or_hash(app, monkeypatch) -> None:
+    from app.conversation import controls
+
+    fresh = controls.RateLimiter()
+    fresh.auth_email_limit = 100
+    fresh.auth_ip_limit = 100
+    monkeypatch.setattr(controls, "_limiter", fresh)
+
+    with _client(app, "203.0.113.80") as client:
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"email": "   ", "password": "x"},
+        )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error"]["code"] == "invalid_email"
