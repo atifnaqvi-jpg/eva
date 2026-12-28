@@ -169,11 +169,9 @@ class RateLimiter:
         ``check``: the IP bucket must see the whole burst, not what is left after an
         account bucket stopped it.
         """
-        normalized = email.strip().lower() if email else ""
-        # An empty/whitespace identity still gets its own bucket. Skipping it let
-        # an anonymous caller fire unlimited login attempts with an empty email
-        # without ever touching auth_email (only the IP bound applied).
-        email_key = normalized or "<empty>"
+        # None means this route has no per-email scope (registration uses only
+        # auth_ip); an empty string is a submitted email and must still count.
+        email_key = (email.strip().lower() or "<empty>") if email is not None else None
         now = time.monotonic()
         with self._lock:
             ip_ok, ip_left = (
@@ -181,8 +179,10 @@ class RateLimiter:
                 if ip
                 else (True, 0)
             )
-            email_ok, email_left = self._hit(
-                "auth_email", email_key, self.auth_email_limit, now
+            email_ok, email_left = (
+                self._hit("auth_email", email_key, self.auth_email_limit, now)
+                if email_key is not None
+                else (True, 0)
             )
         if not email_ok:
             raise RateLimited(
