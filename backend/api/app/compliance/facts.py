@@ -264,6 +264,14 @@ TABLES: tuple[TableFact, ...] = (
         "Life of the account.",
     ),
     TableFact(
+        "usage_reservations",
+        "Short-lived claims on the monthly token budget taken before a provider call "
+        "and deleted once the turn settles (M8). They hold no content and no visitor "
+        "identifier, only the conversation link and the number of tokens reserved; a "
+        "claim left by a crashed worker is dropped after ten minutes.",
+        "Minutes; cascades with its conversation.",
+    ),
+    TableFact(
         "provider_outcomes",
         "One row per answered turn recording whether the model provider succeeded, "
         "which provider and model served it, and — on failure — the exception's type "

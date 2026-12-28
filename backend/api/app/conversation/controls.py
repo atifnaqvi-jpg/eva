@@ -220,6 +220,16 @@ def limiter() -> RateLimiter:
 
 DEFAULT_MONTHLY_TOKEN_BUDGET = 1_000_000
 
+# M8. A reservation is a claim on the month's budget taken before the provider is
+# called and deleted when the turn settles. It must outlive a slow streaming turn
+# (the provider's read timeout is 60 s; a fallback chain can take several), yet a
+# process that dies mid-turn must not leak a claim for the rest of the month — the
+# check below drops any row older than this TTL, which is the crash recovery.
+RESERVATION_TTL_SECONDS = 600
+# The provider call's default max_tokens (`LlmProvider.stream`), the max-output
+# allowance a reservation holds until the provider's own usage frame is reported.
+MAX_OUTPUT_TOKENS = 1024
+
 
 class BudgetExceeded(Exception):
     def __init__(self, *, used: int, budget: int) -> None:
@@ -233,7 +243,9 @@ def monthly_token_usage(session: Session, *, tenant_id: UUID) -> int:
 
     Read from ``usage_records`` rather than a counter on ``tenants``: the ledger is
     already the source of truth for cost (R31), and a denormalised counter would
-    drift the first time a write failed.
+    drift the first time a write failed. Reservations in ``usage_reservations`` are
+    deliberately not included: this is what the tenant spent, and an alert or a
+    report that counted a claim that may still be rolled back would overstate it.
     """
     return int(
         session.execute(
@@ -271,17 +283,118 @@ def monthly_budget(session: Session, *, tenant_id: UUID) -> int:
         return DEFAULT_MONTHLY_TOKEN_BUDGET
 
 
+def _sum_reservations(session: Session, *, tenant_id: UUID) -> int:
+    return int(
+        session.execute(
+            text(
+                """
+                SELECT COALESCE(SUM(reserved_units), 0)
+                  FROM usage_reservations
+                 WHERE tenant_id = :tenant_id
+                   AND created_at >= now() - (:ttl * interval '1 second')
+                """
+            ),
+            {"tenant_id": str(tenant_id), "ttl": RESERVATION_TTL_SECONDS},
+        ).scalar_one()
+    )
+
+
+def reserve_budget(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    conversation_id: UUID | None,
+    estimated_units: int,
+) -> UUID:
+    """Atomically claim ``estimated_units`` of the month's budget (CONV-14, M8).
+
+    The read and the insert that the old ``check_budget`` split are one critical
+    section here: a per-tenant advisory lock serialises concurrent turns, then the
+    spent total, the live reservations and the claim are read inside it, and only
+    a claim that fits the remaining budget is inserted. Two turns starting together
+    therefore cannot both pass a budget that only affords one — the second sees the
+    first's committed reservation and is refused.
+
+    The caller must commit ``session`` (ending the advisory lock's transaction)
+    *before* the provider call: the claim only becomes visible to a concurrent turn
+    when it is committed. ``session`` is the caller's tenant-scoped session.
+
+    CRASH RECOVERY: rows older than :data:`RESERVATION_TTL_SECONDS` are ignored by
+    the sum and purged here on the next check, so a turn that died between claiming
+    and settling cannot hold budget for the rest of the month.
+    """
+    if estimated_units < 0:
+        raise ValueError("estimated_units must be non-negative")
+    # The advisory lock is transaction-scoped (unlocked at commit/rollback) and is
+    # taken on the caller's session so the check-then-insert cannot interleave with
+    # another turn for the same tenant. `hashtextextended` folds the UUID into a
+    # bigint key without a global sequence (no extra identity column to coordinate).
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": str(tenant_id)},
+    )
+    # Stale claims from a crashed process are purged while the lock is held so the
+    # purge and the sum see the same rows.
+    session.execute(
+        text(
+            "DELETE FROM usage_reservations"
+            " WHERE tenant_id = :tenant_id"
+            "   AND created_at < now() - (:ttl * interval '1 second')"
+        ),
+        {"tenant_id": str(tenant_id), "ttl": RESERVATION_TTL_SECONDS},
+    )
+    budget = monthly_budget(session, tenant_id=tenant_id)
+    spent = monthly_token_usage(session, tenant_id=tenant_id)
+    reserved = _sum_reservations(session, tenant_id=tenant_id)
+    used = spent + reserved
+    if used >= budget or used + estimated_units > budget:
+        session.rollback()
+        raise BudgetExceeded(used=used, budget=budget)
+    reservation_id = session.execute(
+        text(
+            """
+            INSERT INTO usage_reservations
+                   (tenant_id, conversation_id, reserved_units)
+            VALUES (:tenant_id, :conversation_id, :units)
+            RETURNING id
+            """
+        ),
+        {
+            "tenant_id": str(tenant_id),
+            "conversation_id": str(conversation_id) if conversation_id else None,
+            "units": estimated_units,
+        },
+    ).scalar_one()
+    return reservation_id
+
+
+def release_budget(session: Session, *, tenant_id: UUID, reservation_id: UUID) -> None:
+    """Drop a reservation once the turn has settled (usage recorded or failed).
+
+    Idempotent: a missing row (already purged as stale, or a retry) is a no-op.
+    """
+    session.execute(
+        text(
+            "DELETE FROM usage_reservations"
+            " WHERE id = :id AND tenant_id = :tenant_id"
+        ),
+        {"id": str(reservation_id), "tenant_id": str(tenant_id)},
+    )
+
+
 def check_budget(session: Session, *, tenant_id: UUID) -> None:
     """Hard stop before the turn spends anything (CONV-14).
 
-    Checked *before* the completion, on the month's usage so far. That means one
-    turn can overshoot the budget by its own cost; the alternative — reserving
-    estimated tokens up front — needs a lock and an accurate estimate, and
-    overshooting by a single answer is a better failure than refusing a turn that
-    would have fit.
+    Kept for callers that only want the read-only check (and for the existing tests);
+    the turn loop now calls :func:`reserve_budget`, which is the atomic version: it
+    also counts in-flight reservations so concurrent turns cannot all slip past a
+    budget that only affords one. ``used`` in the raised error is spent plus
+    reserved, the number the next turn will actually be compared against.
     """
     budget = monthly_budget(session, tenant_id=tenant_id)
-    used = monthly_token_usage(session, tenant_id=tenant_id)
+    used = monthly_token_usage(session, tenant_id=tenant_id) + _sum_reservations(
+        session, tenant_id=tenant_id
+    )
     if used >= budget:
         raise BudgetExceeded(used=used, budget=budget)
 
