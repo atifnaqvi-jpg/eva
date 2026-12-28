@@ -353,6 +353,29 @@ def test_crawl_schedule_is_validated(client, session) -> None:
     assert response.json()["detail"]["error"]["code"] == "invalid_schedule"
 
 
+def test_crawl_of_non_public_target_is_refused_at_submit(client, session, migrated_db) -> None:
+    """A private/metadata URL is refused before a source row or a job exists.
+
+    The worker refused these too (H1), but a 202 + "Crawl started" told the admin
+    the crawl was under way when nothing would ever be fetched.
+    """
+    for url in (
+        "http://127.0.0.1/",
+        "http://169.254.169.254/",
+        "http://100.112.196.48/",
+    ):
+        response = client.post("/api/v1/knowledge/crawls", json={"url": url})
+        assert response.status_code == 422, (url, response.text)
+        assert response.json()["detail"]["error"]["code"] == "url_rejected", url
+    with psycopg.connect(_admin(migrated_db)) as conn:
+        count = conn.execute(
+            "SELECT count(*) FROM knowledge_sources"
+            " WHERE tenant_id = %s AND type = 'crawl'",
+            (session["tenant_id"],),
+        ).fetchone()[0]
+    assert count == 0
+
+
 def test_registration_creates_exactly_one_bot(client, session, migrated_db) -> None:
     """Publish needs a bot id; nothing else in the surface can create one."""
     with psycopg.connect(_admin(migrated_db)) as conn:
