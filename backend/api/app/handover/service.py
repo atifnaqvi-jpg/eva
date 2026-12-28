@@ -89,6 +89,33 @@ def open_handover(
     matches a keyword and contains a request, must not produce two emails — and
     ``handovers`` has no unique constraint to catch that for us.
     """
+    handover_id, _ = open_handover_with_status(
+        session,
+        tenant_id=tenant_id,
+        conversation_id=conversation_id,
+        reason=reason,
+        channel=channel,
+        visitor_name=visitor_name,
+        visitor_email=visitor_email,
+    )
+    return handover_id
+
+
+def open_handover_with_status(
+    session: Session,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    reason: str,
+    channel: str,
+    visitor_name: str | None = None,
+    visitor_email: str | None = None,
+) -> tuple[uuid.UUID, bool]:
+    """Like ``open_handover`` but returns ``(handover_id, created)``.
+
+    The caller needs ``created`` to decide whether to notify: a repeated request on
+    an existing handover must not send another email or re-run the summary.
+    """
     if reason not in REASONS:
         raise ValueError(f"unknown handover reason: {reason!r}")
 
@@ -101,7 +128,7 @@ def open_handover(
         {"tenant_id": str(tenant_id), "conversation_id": str(conversation_id)},
     ).scalar()
     if existing is not None:
-        return existing
+        return existing, False
 
     handover_id = session.execute(
         text(
@@ -161,7 +188,7 @@ def open_handover(
         },
         allow_private=config.WEBHOOK_ALLOW_PRIVATE_HOSTS,
     )
-    return handover_id
+    return handover_id, True
 
 
 def compile_and_deliver(
@@ -204,6 +231,21 @@ def compile_and_deliver(
         ),
         {"tenant_id": str(tenant_id), "id": str(conversation_id)},
     ).mappings().all()
+
+    # Claim the notification before the summary/email so a second request for the
+    # same handover (or a race between two) cannot re-send or pay for a second
+    # summary. The conditional UPDATE serialises on the row.
+    claimed = session.execute(
+        text(
+            "UPDATE handovers SET notified_at = now()"
+            " WHERE tenant_id = :tenant_id AND id = :id AND notified_at IS NULL"
+            " RETURNING id"
+        ),
+        {"tenant_id": str(tenant_id), "id": str(handover_id)},
+    ).scalar()
+    if claimed is None:
+        return None
+    session.commit()
 
     owner_email = policy.settings(context["settings"])["email"]
     body = transcript.compile_transcript(

@@ -1,11 +1,13 @@
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from app.config import EMBEDDING_DIM, MIGRATION_DATABASE_URL
+from app.config import EMBEDDING_DIM, MIGRATION_DATABASE_URL, required_env
 
 config = context.config
 
-config.set_main_option("sqlalchemy.url", MIGRATION_DATABASE_URL)
+config.set_main_option(
+    "sqlalchemy.url", required_env("DATABASE_URL", MIGRATION_DATABASE_URL)
+)
 config.set_main_option("embedding_dim", str(EMBEDDING_DIM))
 
 target_metadata = None

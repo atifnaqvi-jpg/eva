@@ -77,27 +77,36 @@ def validate_credentials_input(email: str, password: str) -> None:
         raise WeakPassword(problem)
 
 
+def _insert_session(
+    session, tenant_id: uuid.UUID, user_id: uuid.UUID, ip: str | None,
+    user_agent: str | None,
+) -> str:
+    """Insert a session row on the caller's transaction and return the raw token."""
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(UTC) + timedelta(seconds=SESSION_TTL_SECONDS)
+    session.execute(
+        text(
+            "INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip,"
+            " user_agent) VALUES (:t, :u, :h, :e, :ip, :ua)"
+        ),
+        {
+            "t": str(tenant_id),
+            "u": str(user_id),
+            "h": hash_token(token),
+            "e": expires,
+            "ip": ip,
+            "ua": user_agent[:512] if user_agent else None,
+        },
+    )
+    return token
+
+
 def _issue_session(
     tenant_id: uuid.UUID, user_id: uuid.UUID, ip: str | None, user_agent: str | None
 ) -> str:
     """Create a session row and return the raw cookie token (only ever sent once)."""
-    token = secrets.token_urlsafe(32)
-    expires = datetime.now(UTC) + timedelta(seconds=SESSION_TTL_SECONDS)
     with tenant_session(tenant_id) as session:
-        session.execute(
-            text(
-                "INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip,"
-                " user_agent) VALUES (:t, :u, :h, :e, :ip, :ua)"
-            ),
-            {
-                "t": str(tenant_id),
-                "u": str(user_id),
-                "h": hash_token(token),
-                "e": expires,
-                "ip": ip,
-                "ua": user_agent[:512] if user_agent else None,
-            },
-        )
+        token = _insert_session(session, tenant_id, user_id, ip, user_agent)
         session.commit()
     return token
 
@@ -227,13 +236,34 @@ def login(
         _audit_login(user["tenant_id"], user["id"], email, succeeded=False, ip=ip)  # type: ignore[arg-type]
         raise InvalidCredentials("invalid email or password")
 
-    if not verify_password(password, str(user["password_hash"])):
+    verified_hash = str(user["password_hash"])
+    if not verify_password(password, verified_hash):
         _audit_login(user["tenant_id"], user["id"], email, succeeded=False, ip=ip)  # type: ignore[arg-type]
         raise InvalidCredentials("invalid email or password")
 
     tenant_id = user["tenant_id"]
+    # M6: serialise against a concurrent password change. Argon2 verification has
+    # already happened and did *not* hold the row lock; now take it, confirm the
+    # hash did not change underneath us, and insert the session in that same
+    # transaction so the change's revocation cannot pass between the check and the
+    # insert. Without the re-check a login that verified the old password could
+    # insert its session after change_password revoked the rest.
+    with tenant_session(tenant_id) as session:
+        current = session.execute(
+            text(
+                "SELECT password_hash FROM users"
+                " WHERE id = :id AND tenant_id = :t FOR UPDATE"
+            ),
+            {"id": str(user["id"]), "t": str(tenant_id)},
+        ).scalar()
+        if current != verified_hash:
+            session.rollback()
+            _audit_login(tenant_id, user["id"], email, succeeded=False, ip=ip)  # type: ignore[arg-type]
+            raise InvalidCredentials("invalid email or password")
+        token = _insert_session(session, tenant_id, user["id"], ip, user_agent)  # type: ignore[arg-type]
+        session.commit()
+
     _audit_login(tenant_id, user["id"], email, succeeded=True, ip=ip)  # type: ignore[arg-type]
-    token = _issue_session(tenant_id, user["id"], ip, user_agent)  # type: ignore[arg-type]
     return (
         AuthenticatedUser(
             user_id=user["id"],  # type: ignore[arg-type]

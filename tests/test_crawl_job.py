@@ -103,7 +103,7 @@ def test_crawl_creates_one_document_per_page(workspace) -> None:
     job, tenant_id, source_id, server_url, migrated_db = workspace
 
     result = asyncio.run(
-        job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/")
+        job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/", allow_private=True)
     )
 
     assert result["crawled"] == 2
@@ -115,9 +115,9 @@ def test_recrawl_skips_unchanged_pages(workspace) -> None:
     """A weekly recrawl must not re-embed a site that has not changed."""
     job, tenant_id, source_id, server_url, migrated_db = workspace
 
-    asyncio.run(job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/"))
+    asyncio.run(job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/", allow_private=True))
     second = asyncio.run(
-        job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/")
+        job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/", allow_private=True)
     )
 
     assert second["created"] == 0
@@ -128,7 +128,7 @@ def test_recrawl_skips_unchanged_pages(workspace) -> None:
 def test_crawl_reuses_the_document_row_for_the_same_url(workspace) -> None:
     job, tenant_id, source_id, server_url, migrated_db = workspace
 
-    asyncio.run(job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/"))
+    asyncio.run(job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/", allow_private=True))
 
     with psycopg.connect(_admin_dsn(migrated_db)) as conn:
         uris = [
@@ -152,7 +152,7 @@ def test_single_page_failure_is_reported_not_fatal(workspace, monkeypatch) -> No
 
     monkeypatch.setattr(job, "ingest_html", flaky)
     result = asyncio.run(
-        job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/")
+        job.crawl_source({}, str(tenant_id), str(source_id), f"{server_url}/", allow_private=True)
     )
 
     assert result["created"] == 1

@@ -11,6 +11,8 @@ from __future__ import annotations
 import httpx
 
 from app.conversation.anthropic_provider import ANTHROPIC_VERSION
+from app.conversation.providers import pinned_pins
+from app.security import url_guard
 
 TIMEOUT = 15.0
 
@@ -79,11 +81,23 @@ def list_models(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
     try:
-        response = httpx.get(url, headers=headers, timeout=TIMEOUT)
+        validated = url_guard.validate_llm_base_url(url)
+    except url_guard.URLRejected as exc:
+        raise ModelListError("provider_error", f"{provider} base URL refused: {exc}") from None
+    try:
+        transport = url_guard.pinned_transport(pinned_pins(validated))
+        with httpx.Client(
+            transport=transport, follow_redirects=False, trust_env=False, timeout=TIMEOUT
+        ) as client:
+            response = client.get(url, headers=headers)
     except httpx.HTTPError as exc:
         raise ModelListError(
             "provider_unreachable", f"could not reach {provider}: {type(exc).__name__}"
         ) from None
+    if 300 <= response.status_code < 400:
+        raise ModelListError(
+            "provider_error", f"{provider} redirected; redirects are refused"
+        )
     if response.status_code >= 400:
         detail = response.text[:200].replace("\n", " ").strip()
         raise ModelListError(

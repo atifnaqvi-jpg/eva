@@ -28,6 +28,12 @@ from app.handover import webhooks
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
+# Creation-time cap so one tenant cannot create an unlimited fan-out of outbound
+# requests. Enforced only when creating, so tenants already above it keep what they
+# have and can still list, test and delete. Active rows only: a soft-disabled row
+# would not be delivered.
+MAX_ACTIVE_WEBHOOKS_PER_TENANT = 20
+
 
 class CreateWebhookRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2048)
@@ -85,6 +91,27 @@ def create_webhook(
         )
     except webhooks.WebhookURLRejected as exc:
         raise _bad("invalid_url", str(exc)) from exc
+
+    # Serialise creations per tenant so two concurrent requests cannot both pass
+    # the count and land above the cap. The tenant row is locked for this
+    # transaction only.
+    session.execute(
+        text("SELECT id FROM tenants WHERE id = :tenant_id FOR UPDATE"),
+        {"tenant_id": str(user.tenant_id)},
+    )
+    active = session.execute(
+        text(
+            "SELECT count(*) FROM webhooks"
+            " WHERE tenant_id = :tenant_id AND active"
+        ),
+        {"tenant_id": str(user.tenant_id)},
+    ).scalar_one()
+    if active >= MAX_ACTIVE_WEBHOOKS_PER_TENANT:
+        raise _bad(
+            "webhook_limit_reached",
+            f"at most {MAX_ACTIVE_WEBHOOKS_PER_TENANT} active webhooks per tenant",
+            status.HTTP_409_CONFLICT,
+        )
 
     webhook_id = uuid.uuid4()
     reference = webhooks.secret_reference(user.tenant_id, webhook_id)

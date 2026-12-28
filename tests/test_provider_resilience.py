@@ -696,10 +696,16 @@ class _Handler:
 
 
 @pytest.fixture
-def server():
+def server(monkeypatch):
     import http.server
     import threading
 
+    # These tests point a real provider at a loopback mock server. The outbound
+    # guard would refuse that without the operator escape hatch, exactly as it
+    # refuses a tenant's private endpoint in production.
+    from app import config as app_config
+
+    monkeypatch.setattr(app_config, "WEBHOOK_ALLOW_PRIVATE_HOSTS", True)
     servers: list[http.server.HTTPServer] = []
 
     def start(handler_fn):

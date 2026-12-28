@@ -272,6 +272,10 @@ live = 0
 peak = 0
 lock = threading.Lock()
 derive = passwords._derive
+# All 16 must reach the counter before any derivation starts: at 32 KiB/t=1 a
+# derivation can finish inside one GIL switch interval, so without the barrier
+# the threads serialise on a loaded runner and peak reads 1 (observed in CI).
+gate = threading.Barrier(16, timeout=30)
 
 def counted(password, salt):
     global live, peak
@@ -279,6 +283,7 @@ def counted(password, salt):
         live += 1
         peak = max(peak, live)
     try:
+        gate.wait()
         return derive(password, salt)
     finally:
         with lock:

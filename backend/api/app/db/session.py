@@ -19,7 +19,7 @@ from uuid import UUID
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import APP_DATABASE_URL, TENANT_SETTING
+from app.config import APP_DATABASE_URL, TENANT_SETTING, required_env
 
 
 def _apply_tenant_setting(session: Session, transaction, connection) -> None:
@@ -41,7 +41,9 @@ def make_session_factory(bind) -> sessionmaker:
     return factory
 
 
-engine = create_engine(APP_DATABASE_URL, pool_pre_ping=True)
+engine = create_engine(
+    required_env("APP_DATABASE_URL", APP_DATABASE_URL), pool_pre_ping=True
+)
 SessionLocal = make_session_factory(engine)
 
 

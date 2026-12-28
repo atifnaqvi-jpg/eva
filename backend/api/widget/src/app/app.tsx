@@ -17,7 +17,7 @@ import { flushSync } from "preact/compat";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Citation, Handover, ToApp } from "../shared/protocol";
 import { PROTOCOL_VERSION } from "../shared/protocol";
-import { parseBlocks } from "../shared/markdown";
+import { parseBlocks, safeHref } from "../shared/markdown";
 import type { Block, Inline } from "../shared/markdown";
 import { readableText } from "../shared/contrast";
 
@@ -200,11 +200,12 @@ function CitationChips({ citations }: { citations: Citation[] }): preact.VNode {
     <div class="cites" aria-label="Sources">
       {citations.map((citation, index) => {
         const label = citation.document ?? citation.section ?? "Source";
-        return citation.uri ? (
+        const href = citation.uri ? safeHref(citation.uri) : null;
+        return href ? (
           <a
             key={index}
             class="chip"
-            href={citation.uri}
+            href={href}
             target="_blank"
             rel="noopener noreferrer"
             title={label}

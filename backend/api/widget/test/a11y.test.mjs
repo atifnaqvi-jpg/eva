@@ -138,3 +138,21 @@ test("the AI disclosure is rendered unconditionally (SEC-14)", () => {
   // day one, and a toggle that can hide it defeats the purpose.
   assert.match(APP, /You are chatting with an AI assistant\./);
 });
+
+test("citation chips pass the URI through safeHref (M14)", () => {
+  // A citation URI can come from tenant knowledge metadata; it must go through
+  // the same scheme allowlist as markdown links, or `javascript:` becomes a link.
+  // Assert the call site, not the helper: markdown.ts's own test proves the helper.
+  assert.match(
+    APP,
+    /safeHref\(citation\.uri\)/,
+    "CitationChips must run citation.uri through safeHref()",
+  );
+  assert.ok(
+    !/href=\{citation\.uri\}/.test(APP),
+    "citation.uri is used as an href without safeHref()",
+  );
+  // A rejected scheme still renders the label, as plain text (the span branch),
+  // rather than dropping the source.
+  assert.match(APP, /class="chip" title=\{label\}/);
+});

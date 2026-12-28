@@ -333,8 +333,9 @@ def change_password(
     ).first()
     if row is None:
         raise _error("profile_not_found", "unknown user", status.HTTP_404_NOT_FOUND)
+    verified_hash = row[0]
 
-    if not passwords.verify_password(body.current_password, row[0]):
+    if not passwords.verify_password(body.current_password, verified_hash):
         raise _error(
             "invalid_credentials",
             "current password is not correct",
@@ -344,12 +345,52 @@ def change_password(
     if problem is not None:
         raise _error("weak_password", problem, status.HTTP_422_UNPROCESSABLE_CONTENT)
 
-    session.execute(
-        text("UPDATE users SET password_hash = :h WHERE id = :id AND tenant_id = :t"),
+    new_hash = passwords.hash_password(body.new_password)
+    # M6: lock the user row for the update + revocation, in the same transaction a
+    # concurrent login takes after verifying its password. Whichever gets the lock
+    # first wins: a login that committed its session before this lock is revoked
+    # here; one that arrives after re-reads the changed hash and is refused. The
+    # re-check refuses a second change whose verified hash is already stale.
+    locked_hash = session.execute(
+        text(
+            "SELECT password_hash FROM users"
+            " WHERE id = :id AND tenant_id = :t FOR UPDATE"
+        ),
+        {"id": str(user.user_id), "t": str(user.tenant_id)},
+    ).scalar_one_or_none()
+    if locked_hash is None:
+        raise _error("profile_not_found", "unknown user", status.HTTP_404_NOT_FOUND)
+    if locked_hash != verified_hash:
+        raise _error(
+            "invalid_credentials",
+            "current password is not correct",
+            status.HTTP_401_UNAUTHORIZED,
+        )
+    changed_at = session.execute(
+        text(
+            "UPDATE users SET password_hash = :h,"
+            " password_changed_at = clock_timestamp()"
+            " WHERE id = :id AND tenant_id = :t"
+            " RETURNING password_changed_at"
+        ),
         {
-            "h": passwords.hash_password(body.new_password),
+            "h": new_hash,
             "id": str(user.user_id),
             "t": str(user.tenant_id),
+        },
+    ).scalar_one()
+    # Keep the caller's own session valid against the password_changed_at check:
+    # equality is accepted by auth_session_by_token, and the session row was
+    # minted before this moment.
+    session.execute(
+        text(
+            "UPDATE sessions SET created_at = :at"
+            " WHERE user_id = :id AND id = :current"
+        ),
+        {
+            "at": changed_at,
+            "id": str(user.user_id),
+            "current": str(user.session_id),
         },
     )
     session.execute(

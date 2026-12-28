@@ -66,7 +66,7 @@ def server():
 def test_crawl_collects_same_site_html_pages(server) -> None:
     from app.ingestion.crawler import crawl
 
-    result = asyncio.run(crawl(f"{server}/", max_pages=10))
+    result = asyncio.run(crawl(f"{server}/", max_pages=10, allow_private=True))
 
     urls = {p.url for p in result.pages}
     assert f"{server}/shipping" in urls
@@ -77,7 +77,7 @@ def test_crawl_collects_same_site_html_pages(server) -> None:
 def test_crawl_never_leaves_the_configured_domain(server) -> None:
     from app.ingestion.crawler import crawl
 
-    result = asyncio.run(crawl(f"{server}/", max_pages=10))
+    result = asyncio.run(crawl(f"{server}/", max_pages=10, allow_private=True))
 
     assert all(p.url.startswith(server) for p in result.pages)
     reasons = dict(result.skipped)
@@ -87,7 +87,7 @@ def test_crawl_never_leaves_the_configured_domain(server) -> None:
 def test_robots_txt_disallow_is_honoured(server) -> None:
     from app.ingestion.crawler import crawl
 
-    result = asyncio.run(crawl(f"{server}/", max_pages=10, respect_robots=True))
+    result = asyncio.run(crawl(f"{server}/", max_pages=10, respect_robots=True, allow_private=True))
 
     assert not any("/private" in p.url for p in result.pages)
     assert dict(result.skipped).get(f"{server}/private") == "robots-disallow"
@@ -97,14 +97,14 @@ def test_robots_can_be_bypassed_only_explicitly(server) -> None:
     """``respect_robots=False`` exists for a site the owner controls."""
     from app.ingestion.crawler import crawl
 
-    result = asyncio.run(crawl(f"{server}/", max_pages=10, respect_robots=False))
+    result = asyncio.run(crawl(f"{server}/", max_pages=10, respect_robots=False, allow_private=True))
     assert any("/private" in p.url for p in result.pages)
 
 
 def test_non_html_assets_are_skipped(server) -> None:
     from app.ingestion.crawler import crawl
 
-    result = asyncio.run(crawl(f"{server}/", max_pages=10))
+    result = asyncio.run(crawl(f"{server}/", max_pages=10, allow_private=True))
     assert not any(p.url.endswith(".pdf") for p in result.pages)
     assert dict(result.skipped).get(f"{server}/brochure.pdf") == "unsupported-scheme-or-asset"
 
@@ -112,7 +112,7 @@ def test_non_html_assets_are_skipped(server) -> None:
 def test_page_cap_is_enforced(server) -> None:
     from app.ingestion.crawler import crawl
 
-    result = asyncio.run(crawl(f"{server}/", max_pages=2))
+    result = asyncio.run(crawl(f"{server}/", max_pages=2, allow_private=True))
     assert len(result.pages) == 2, "the cap must bound the crawl, not just the queue"
 
 

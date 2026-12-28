@@ -49,6 +49,10 @@ TENANT_REQUESTS_PER_MINUTE = 120
 # request, not to police shared addresses.
 IP_REQUESTS_PER_MINUTE = 60
 USER_REQUESTS_PER_MINUTE = 60
+# Pre-authentication limits (M5): login and registration run before there is a
+# tenant_id or user_id to key on, so these use their own narrow scopes.
+AUTH_IP_REQUESTS_PER_MINUTE = 20
+AUTH_EMAIL_REQUESTS_PER_MINUTE = 10
 
 _WINDOW_SECONDS = 60.0
 
@@ -61,6 +65,8 @@ class RateLimiter:
     tenant_limit: int = TENANT_REQUESTS_PER_MINUTE
     ip_limit: int = IP_REQUESTS_PER_MINUTE
     user_limit: int = USER_REQUESTS_PER_MINUTE
+    auth_ip_limit: int = AUTH_IP_REQUESTS_PER_MINUTE
+    auth_email_limit: int = AUTH_EMAIL_REQUESTS_PER_MINUTE
     window_seconds: float = _WINDOW_SECONDS
     _counts: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     _window_start: dict[tuple[str, str], float] = field(
@@ -85,7 +91,7 @@ class RateLimiter:
         self,
         *,
         tenant_id: UUID,
-        visitor_session_id: str,
+        visitor_session_id: str | None = None,
         ip: str | None = None,
     ) -> None:
         """Raise ``RateLimited`` if any scope is over its limit (R36, SEC-02).
@@ -96,15 +102,21 @@ class RateLimiter:
 
         The IP scope is what makes the visitor scope non-gameable: a script can send
         a fresh ``visitor_session_id`` every request, but it cannot shed its address.
+        ``visitor_session_id=None`` skips the visitor scope for routes that have no
+        visitor identity yet (minting a widget session applies IP and tenant only).
         """
         now = time.monotonic()
         with self._lock:
             tenant_ok, tenant_left = self._hit(
                 "tenant", str(tenant_id), self.tenant_limit, now
             )
-            visitor_ok, visitor_left = self._hit(
-                "visitor", f"{tenant_id}:{visitor_session_id}",
-                self.visitor_limit, now,
+            visitor_ok, visitor_left = (
+                self._hit(
+                    "visitor", f"{tenant_id}:{visitor_session_id}",
+                    self.visitor_limit, now,
+                )
+                if visitor_session_id is not None
+                else (True, 0)
             )
             ip_ok, ip_left = (
                 self._hit("ip", ip, self.ip_limit, now) if ip else (True, 0)
@@ -144,6 +156,45 @@ class RateLimiter:
                 remaining=left,
             )
 
+    def check_auth(self, *, ip: str | None = None, email: str | None = None) -> None:
+        """Pre-authentication limits for login and registration (M5).
+
+        There is no tenant or user identity yet, so keying on either would be an
+        invented value. The two scopes answer different attacks: ``auth_email``
+        throttles password guessing against one account, and ``auth_ip`` throttles a
+        script trying many addresses or mass registrations from one host. The email
+        is normalised so a different case cannot mint a fresh bucket.
+
+        Both scopes are counted even when one has already tripped, matching
+        ``check``: the IP bucket must see the whole burst, not what is left after an
+        account bucket stopped it.
+        """
+        normalized = email.strip().lower() if email else None
+        now = time.monotonic()
+        with self._lock:
+            ip_ok, ip_left = (
+                self._hit("auth_ip", ip, self.auth_ip_limit, now)
+                if ip
+                else (True, 0)
+            )
+            email_ok, email_left = (
+                self._hit("auth_email", normalized, self.auth_email_limit, now)
+                if normalized
+                else (True, 0)
+            )
+        if not email_ok:
+            raise RateLimited(
+                "auth_email_rate_limited",
+                retry_after=int(self.window_seconds),
+                remaining=email_left,
+            )
+        if ip is not None and not ip_ok:
+            raise RateLimited(
+                "auth_ip_rate_limited",
+                retry_after=int(self.window_seconds),
+                remaining=ip_left,
+            )
+
     def reset(self) -> None:
         with self._lock:
             self._counts.clear()
@@ -169,6 +220,16 @@ def limiter() -> RateLimiter:
 
 DEFAULT_MONTHLY_TOKEN_BUDGET = 1_000_000
 
+# M8. A reservation is a claim on the month's budget taken before the provider is
+# called and deleted when the turn settles. It must outlive a slow streaming turn
+# (the provider's read timeout is 60 s; a fallback chain can take several), yet a
+# process that dies mid-turn must not leak a claim for the rest of the month — the
+# check below drops any row older than this TTL, which is the crash recovery.
+RESERVATION_TTL_SECONDS = 600
+# The provider call's default max_tokens (`LlmProvider.stream`), the max-output
+# allowance a reservation holds until the provider's own usage frame is reported.
+MAX_OUTPUT_TOKENS = 1024
+
 
 class BudgetExceeded(Exception):
     def __init__(self, *, used: int, budget: int) -> None:
@@ -182,7 +243,9 @@ def monthly_token_usage(session: Session, *, tenant_id: UUID) -> int:
 
     Read from ``usage_records`` rather than a counter on ``tenants``: the ledger is
     already the source of truth for cost (R31), and a denormalised counter would
-    drift the first time a write failed.
+    drift the first time a write failed. Reservations in ``usage_reservations`` are
+    deliberately not included: this is what the tenant spent, and an alert or a
+    report that counted a claim that may still be rolled back would overstate it.
     """
     return int(
         session.execute(
@@ -220,17 +283,118 @@ def monthly_budget(session: Session, *, tenant_id: UUID) -> int:
         return DEFAULT_MONTHLY_TOKEN_BUDGET
 
 
+def _sum_reservations(session: Session, *, tenant_id: UUID) -> int:
+    return int(
+        session.execute(
+            text(
+                """
+                SELECT COALESCE(SUM(reserved_units), 0)
+                  FROM usage_reservations
+                 WHERE tenant_id = :tenant_id
+                   AND created_at >= now() - (:ttl * interval '1 second')
+                """
+            ),
+            {"tenant_id": str(tenant_id), "ttl": RESERVATION_TTL_SECONDS},
+        ).scalar_one()
+    )
+
+
+def reserve_budget(
+    session: Session,
+    *,
+    tenant_id: UUID,
+    conversation_id: UUID | None,
+    estimated_units: int,
+) -> UUID:
+    """Atomically claim ``estimated_units`` of the month's budget (CONV-14, M8).
+
+    The read and the insert that the old ``check_budget`` split are one critical
+    section here: a per-tenant advisory lock serialises concurrent turns, then the
+    spent total, the live reservations and the claim are read inside it, and only
+    a claim that fits the remaining budget is inserted. Two turns starting together
+    therefore cannot both pass a budget that only affords one — the second sees the
+    first's committed reservation and is refused.
+
+    The caller must commit ``session`` (ending the advisory lock's transaction)
+    *before* the provider call: the claim only becomes visible to a concurrent turn
+    when it is committed. ``session`` is the caller's tenant-scoped session.
+
+    CRASH RECOVERY: rows older than :data:`RESERVATION_TTL_SECONDS` are ignored by
+    the sum and purged here on the next check, so a turn that died between claiming
+    and settling cannot hold budget for the rest of the month.
+    """
+    if estimated_units < 0:
+        raise ValueError("estimated_units must be non-negative")
+    # The advisory lock is transaction-scoped (unlocked at commit/rollback) and is
+    # taken on the caller's session so the check-then-insert cannot interleave with
+    # another turn for the same tenant. `hashtextextended` folds the UUID into a
+    # bigint key without a global sequence (no extra identity column to coordinate).
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": str(tenant_id)},
+    )
+    # Stale claims from a crashed process are purged while the lock is held so the
+    # purge and the sum see the same rows.
+    session.execute(
+        text(
+            "DELETE FROM usage_reservations"
+            " WHERE tenant_id = :tenant_id"
+            "   AND created_at < now() - (:ttl * interval '1 second')"
+        ),
+        {"tenant_id": str(tenant_id), "ttl": RESERVATION_TTL_SECONDS},
+    )
+    budget = monthly_budget(session, tenant_id=tenant_id)
+    spent = monthly_token_usage(session, tenant_id=tenant_id)
+    reserved = _sum_reservations(session, tenant_id=tenant_id)
+    used = spent + reserved
+    if used >= budget or used + estimated_units > budget:
+        session.rollback()
+        raise BudgetExceeded(used=used, budget=budget)
+    reservation_id = session.execute(
+        text(
+            """
+            INSERT INTO usage_reservations
+                   (tenant_id, conversation_id, reserved_units)
+            VALUES (:tenant_id, :conversation_id, :units)
+            RETURNING id
+            """
+        ),
+        {
+            "tenant_id": str(tenant_id),
+            "conversation_id": str(conversation_id) if conversation_id else None,
+            "units": estimated_units,
+        },
+    ).scalar_one()
+    return reservation_id
+
+
+def release_budget(session: Session, *, tenant_id: UUID, reservation_id: UUID) -> None:
+    """Drop a reservation once the turn has settled (usage recorded or failed).
+
+    Idempotent: a missing row (already purged as stale, or a retry) is a no-op.
+    """
+    session.execute(
+        text(
+            "DELETE FROM usage_reservations"
+            " WHERE id = :id AND tenant_id = :tenant_id"
+        ),
+        {"id": str(reservation_id), "tenant_id": str(tenant_id)},
+    )
+
+
 def check_budget(session: Session, *, tenant_id: UUID) -> None:
     """Hard stop before the turn spends anything (CONV-14).
 
-    Checked *before* the completion, on the month's usage so far. That means one
-    turn can overshoot the budget by its own cost; the alternative — reserving
-    estimated tokens up front — needs a lock and an accurate estimate, and
-    overshooting by a single answer is a better failure than refusing a turn that
-    would have fit.
+    Kept for callers that only want the read-only check (and for the existing tests);
+    the turn loop now calls :func:`reserve_budget`, which is the atomic version: it
+    also counts in-flight reservations so concurrent turns cannot all slip past a
+    budget that only affords one. ``used`` in the raised error is spent plus
+    reserved, the number the next turn will actually be compared against.
     """
     budget = monthly_budget(session, tenant_id=tenant_id)
-    used = monthly_token_usage(session, tenant_id=tenant_id)
+    used = monthly_token_usage(session, tenant_id=tenant_id) + _sum_reservations(
+        session, tenant_id=tenant_id
+    )
     if used >= budget:
         raise BudgetExceeded(used=used, budget=budget)
 

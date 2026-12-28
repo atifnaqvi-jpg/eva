@@ -70,6 +70,10 @@ class Action:
     TENANT_SETTINGS_UPDATED = "tenant.settings_updated"
     CONVERSATION_ERASED = "conversation.erased"
     CONVERSATION_DEBUG_VIEWED = "conversation.debug_viewed"
+    # M9. The SAR export can carry the same per-turn operational facts (model,
+    # latency, token counts) as the debug view, so returning them is an audited
+    # access on its own name rather than folded into the debug receipt.
+    CONVERSATION_TELEMETRY_EXPORTED = "conversation.telemetry_exported"
     # SEC-15. Verification gets its own action name in both directions: a failed attempt
     # is the interesting one when a domain is being claimed by someone who cannot prove
     # it, and folding it into the success would hide that.

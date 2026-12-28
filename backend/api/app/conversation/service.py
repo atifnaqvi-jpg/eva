@@ -36,7 +36,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.audit import service as audit
-from app.config import LLM_DEFAULT_MODEL
+from app.config import LLM_DEFAULT_MODEL, SESSION_TIMEOUT_SECONDS
 from app.conversation import prompt as prompt_builder
 from app.handover import service as handover
 from app.conversation import controls
@@ -44,6 +44,7 @@ from app.conversation.response_cache import CacheScope, policy_fingerprint
 from app.conversation import suggestions as suggestion_engine
 from app.conversation.llm import ChatMessage, LlmProvider
 from app.conversation.memory import load_history
+from app.db import session as db_session
 from app.ingestion.tokens import count_tokens
 from app.retrieval import pipeline as retrieval
 from app.retrieval import embedding
@@ -61,12 +62,6 @@ UNAVAILABLE_MESSAGE = (
     "I'm having trouble answering right now. I can pass your question to the team "
     "and someone will get back to you."
 )
-
-# CONV-09: an idle conversation is closed rather than left `active`. A visitor who
-# walked away mid-question and comes back an hour later is starting a new
-# conversation, not continuing one: replaying that gap as history is misleading and
-# costs tokens for no benefit.
-SESSION_TIMEOUT_SECONDS = 30 * 60
 
 EVENT_TOKEN = "token"
 EVENT_FINAL = "final"
@@ -305,7 +300,7 @@ async def turn_events(
         "conversation.turn",
         **{"tenant.id": str(tenant_id), "conversation.id": str(conversation_id)},
     ) as turn_span:
-        async for event_name, payload in _turn_events(
+        inner = _turn_events(
             session,
             tenant_id=tenant_id,
             conversation_id=conversation_id,
@@ -314,20 +309,29 @@ async def turn_events(
             provider=provider,
             model=model,
             reranker=reranker,
-        ):
-            if event_name == EVENT_FINAL:
-                tracing.set_attributes(
-                    turn_span,
-                    **{
-                        "turn.declined": bool(payload.get("declined")),
-                        "turn.degraded": bool(payload.get("degraded")),
-                        "turn.model": payload.get("model"),
-                        "turn.confidence": payload.get("confidence"),
-                    },
-                )
-            elif event_name == EVENT_ERROR:
-                tracing.set_attributes(turn_span, **{"turn.error": payload.get("code")})
-            yield event_name, payload
+        )
+        try:
+            async for event_name, payload in inner:
+                if event_name == EVENT_FINAL:
+                    tracing.set_attributes(
+                        turn_span,
+                        **{
+                            "turn.declined": bool(payload.get("declined")),
+                            "turn.degraded": bool(payload.get("degraded")),
+                            "turn.model": payload.get("model"),
+                            "turn.confidence": payload.get("confidence"),
+                        },
+                    )
+                elif event_name == EVENT_ERROR:
+                    tracing.set_attributes(turn_span, **{"turn.error": payload.get("code")})
+                yield event_name, payload
+        finally:
+            # M8: a disconnect closes this wrapper at a yield. Python's `async for`
+            # does not close the iterator it was consuming, so without this the inner
+            # generator's finally (which records the aborted turn's usage and drops
+            # the budget reservation) would wait for garbage collection instead of
+            # running when the visitor leaves.
+            await inner.aclose()
 
 
 async def _turn_events(
@@ -728,11 +732,33 @@ async def _turn_events(
         history=history,
         extra_instructions=context["instructions"],
     )
+    # M8 / CONV-14. Claim the turn's maximum cost atomically before the provider is
+    # called, and commit the claim before streaming. Without the reservation two turns
+    # starting together both read the same month-to-date total and both pass a budget
+    # that only affords one; with it, a per-tenant advisory lock serialises the
+    # check-then-insert and the second turn sees the first's committed claim.
+    estimated_prompt_tokens = sum(count_tokens(m.content) for m in messages)
+    try:
+        reservation_id = controls.reserve_budget(
+            session,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            estimated_units=estimated_prompt_tokens + controls.MAX_OUTPUT_TOKENS,
+        )
+    except controls.BudgetExceeded as exc:
+        yield EVENT_ERROR, {
+            "code": "budget_exceeded",
+            "used": exc.used,
+            "budget": exc.budget,
+        }
+        return
     # OPS-14, second half. The prompt is rendered, so nothing below this point needs a
     # connection until the answer is written. Holding the transaction across the
     # provider stream is what made the pool the next bottleneck once the loop was free:
     # 15 concurrent turns sat `idle in transaction` for the whole stream, and the 16th
-    # visitor onwards could not check out a connection at all.
+    # visitor onwards could not check out a connection at all. This commit also ends
+    # the transaction that holds the reservation's advisory lock, so the next turn for
+    # the same tenant can read the claim.
     session.commit()
 
     parts: list[str] = []
@@ -753,52 +779,120 @@ async def _turn_events(
     # the number is the provider's latency rather than retrieval plus rendering.
     llm_started_at: float | None = None
     llm_latency_ms: int | None = None
+    # M8: the generator below can be closed mid-stream (client disconnect raises
+    # GeneratorExit at the token yield) or cancelled. The `finally` settles the turn's
+    # reservation and records what was spent; `turn_settled` marks the paths that have
+    # already done so normally.
+    stream = None
+    turn_settled = False
     try:
-        with tracing.span(
-            "llm.stream",
-            **{"llm.model": chosen_model, "llm.provider": getattr(provider, "key", None)},
-        ) as llm_span:
-            started = time.perf_counter()
-            llm_started_at = started
-            async for chunk in provider.stream(messages, model=chosen_model):
-                if chunk.provider and served_by is None and chunk.text:
-                    served_by = chunk.provider
-                if chunk.prompt_tokens is not None or chunk.completion_tokens is not None:
-                    prompt_tokens, completion_tokens = (
-                        chunk.prompt_tokens, chunk.completion_tokens,
-                    )
-                    usage_reported = True
-                if chunk.text:
-                    if first_token_at is None:
-                        # §22 asks for time-to-first-token specifically: it is the
-                        # number the visitor feels, and a provider that is fast
-                        # overall but slow to start reads as a hung widget.
-                        first_token_at = time.perf_counter()
-                        llm_span.set_attribute(
-                            "llm.time_to_first_token_ms",
-                            round((first_token_at - started) * 1000, 3),
+        try:
+            with tracing.span(
+                "llm.stream",
+                **{"llm.model": chosen_model, "llm.provider": getattr(provider, "key", None)},
+            ) as llm_span:
+                started = time.perf_counter()
+                llm_started_at = started
+                stream = provider.stream(messages, model=chosen_model)
+                async for chunk in stream:
+                    if chunk.provider and served_by is None and chunk.text:
+                        served_by = chunk.provider
+                    if chunk.prompt_tokens is not None or chunk.completion_tokens is not None:
+                        prompt_tokens, completion_tokens = (
+                            chunk.prompt_tokens, chunk.completion_tokens,
                         )
-                    parts.append(chunk.text)
-                    yield EVENT_TOKEN, {"text": chunk.text}
-    except Exception as exc:  # noqa: BLE001 - a provider crash must not break the stream
-        # The type, not the message: a provider message is built from up to 300 chars of
-        # the response body and can echo the prompt, and this value is persisted.
-        error_class = type(exc).__name__
-        logger.exception("llm stream failed (tenant=%s)", tenant_id)
+                        usage_reported = True
+                    if chunk.text:
+                        if first_token_at is None:
+                            # §22 asks for time-to-first-token specifically: it is the
+                            # number the visitor feels, and a provider that is fast
+                            # overall but slow to start reads as a hung widget.
+                            first_token_at = time.perf_counter()
+                            llm_span.set_attribute(
+                                "llm.time_to_first_token_ms",
+                                round((first_token_at - started) * 1000, 3),
+                            )
+                        parts.append(chunk.text)
+                        yield EVENT_TOKEN, {"text": chunk.text}
+        except Exception as exc:  # noqa: BLE001 - a provider crash must not break the stream
+            # The type, not the message: a provider message is built from up to 300 chars of
+            # the response body and can echo the prompt, and this value is persisted.
+            error_class = type(exc).__name__
+            logger.exception("llm stream failed (tenant=%s)", tenant_id)
 
-    if llm_started_at is not None and parts:
-        # Only for a turn that produced text. The degraded branch below is a canned
-        # apology written after the failure, so its duration is time-to-failure, not
-        # answer latency; including it would make an outage look like a slow provider.
-        llm_latency_ms = int((time.perf_counter() - llm_started_at) * 1000)
+        if llm_started_at is not None and parts:
+            # Only for a turn that produced text. The degraded branch below is a canned
+            # apology written after the failure, so its duration is time-to-failure, not
+            # answer latency; including it would make an outage look like a slow provider.
+            llm_latency_ms = int((time.perf_counter() - llm_started_at) * 1000)
 
-    if not parts:
-        # Either the stream raised or it produced nothing; both are one failure
-        # from the visitor's side, so they get one message.
-        answer = UNAVAILABLE_MESSAGE
-        # No generated chips on the degraded path: the provider just failed, so
-        # asking it again for suggestions would be the same broken call twice.
-        follow_ups = settings["proactive"]
+        if not parts:
+            # Either the stream raised or it produced nothing; both are one failure
+            # from the visitor's side, so they get one message.
+            answer = UNAVAILABLE_MESSAGE
+            # No generated chips on the degraded path: the provider just failed, so
+            # asking it again for suggestions would be the same broken call twice.
+            follow_ups = settings["proactive"]
+            assistant_id = _insert_message(
+                session,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                role="assistant",
+                content=answer,
+                citations=citations,
+                suggestions=follow_ups,
+                model=chosen_model,
+                confidence=result.best_score,
+            )
+            # OPS-12. This *is* the event OPS-04's provider error-rate alert watches, and
+            # until now it left no durable trace at all: the log line went to stdout and the
+            # path returned. Recorded before the commit so a crash cannot lose it.
+            controls.record_provider_outcome(
+                session,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                provider=served_by or getattr(provider, "key", None),
+                model=chosen_model,
+                outcome=controls.OUTCOME_FAILURE,
+                error_class=error_class or "EmptyStream",
+            )
+            controls.release_budget(
+                session, tenant_id=tenant_id, reservation_id=reservation_id
+            )
+            session.commit()
+            turn_settled = True
+            yield EVENT_TOKEN, {"text": answer}
+            yield EVENT_FINAL, {
+                "message_id": str(assistant_id),
+                "visitor_message_id": str(visitor_message_id),
+                "declined": False,
+                "degraded": True,
+                "citations": citations,
+                "suggestions": follow_ups,
+                "confidence": round(result.best_score, 4),
+                "threshold": result.threshold,
+                "usage": {},
+            }
+            return
+
+        answer = "".join(parts)
+        follow_ups = await _follow_ups(
+            provider,
+            settings=settings,
+            model=chosen_model,
+            question=question,
+            answer=answer,
+            declined=False,
+        )
+        # OPS-12. Real counts when the provider reports them (it does once the request asks
+        # for `stream_options.include_usage`); otherwise the repository's own estimator, so
+        # the ledger, the budget stop and the analytics totals are approximate rather than
+        # structurally zero. The estimate is documented as an estimate — R31's metering was
+        # never a billing guarantee, and CONV-14 compares against a budget the tenant sets.
+        if prompt_tokens is None:
+            prompt_tokens = sum(count_tokens(m.content) for m in messages)
+        if completion_tokens is None:
+            completion_tokens = count_tokens(answer)
         assistant_id = _insert_message(
             session,
             tenant_id=tenant_id,
@@ -809,138 +903,158 @@ async def _turn_events(
             suggestions=follow_ups,
             model=chosen_model,
             confidence=result.best_score,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency_ms=llm_latency_ms,
         )
-        # OPS-12. This *is* the event OPS-04's provider error-rate alert watches, and
-        # until now it left no durable trace at all: the log line went to stdout and the
-        # path returned. Recorded before the commit so a crash cannot lose it.
+        controls.record_usage(
+            session,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            model=chosen_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            provider=served_by or getattr(provider, "key", None),
+        )
         controls.record_provider_outcome(
             session,
             tenant_id=tenant_id,
             conversation_id=conversation_id,
             provider=served_by or getattr(provider, "key", None),
             model=chosen_model,
-            outcome=controls.OUTCOME_FAILURE,
-            error_class=error_class or "EmptyStream",
+            outcome=controls.OUTCOME_SUCCESS,
         )
+        controls.release_budget(
+            session, tenant_id=tenant_id, reservation_id=reservation_id
+        )
+        # M8 / §4.6, §4.7. Cache only a clean, grounded answer that may be shared, and
+        # only after it is complete. The write runs off the event loop (`to_thread`) just
+        # as the lookup does, so a slow Redis cannot stall other visitors.
+        #
+        # Never store (§4.6), each blocking only the write and never the answer the
+        # visitor already has:
+        #   * the question or the answer carries an email or a phone number — the answer
+        #     is screened too because the answer is what gets stored;
+        #   * the answer came from a provider that is not the first in the chain, so a
+        #     fallback answer is not pinned for a day after the first choice recovers.
+        # Declines, handovers and degraded turns never reach this point; follow-up turns
+        # are excluded above (history present); a preview uses its own path and never
+        # calls this module.
+        first_choice = _first_choice_key(provider)
+        served_first = served_by is None or first_choice is None or served_by == first_choice
+        if cache_scope is None:
+            write_result, write_reason = "skipped", "disabled"
+        elif not served_first:
+            write_result, write_reason = "skipped", "fallback provider"
+        elif _has_personal_data(question) or _has_personal_data(answer):
+            write_result, write_reason = "skipped", "personal data"
+        else:
+            write_result, write_reason = await asyncio.to_thread(
+                controls.cache().put,
+                cache_scope,
+                {
+                    "answer": answer,
+                    "citations": citations,
+                    "suggestions": follow_ups,
+                    "confidence": round(result.best_score, 4),
+                    "model": chosen_model,
+                },
+            )
+        obs_metrics.counters().record_cache_write(write_result, write_reason)
         session.commit()
-        yield EVENT_TOKEN, {"text": answer}
+        turn_settled = True
         yield EVENT_FINAL, {
             "message_id": str(assistant_id),
             "visitor_message_id": str(visitor_message_id),
             "declined": False,
-            "degraded": True,
+            "degraded": False,
             "citations": citations,
             "suggestions": follow_ups,
             "confidence": round(result.best_score, 4),
             "threshold": result.threshold,
-            "usage": {},
+            "model": chosen_model,
+            # §17.4's contract has carried `usage` on `final` since WP-11 and has always
+            # sent `{}`; now the numbers exist, so the field says what the blueprint says
+            # it says. `reported` distinguishes the provider's own counts from this
+            # repository's estimate, because a consumer charting this deserves to know.
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "reported": usage_reported,
+            },
         }
-        return
 
-    answer = "".join(parts)
-    follow_ups = await _follow_ups(
-        provider,
-        settings=settings,
-        model=chosen_model,
-        question=question,
-        answer=answer,
-        declined=False,
-    )
-    # OPS-12. Real counts when the provider reports them (it does once the request asks
-    # for `stream_options.include_usage`); otherwise the repository's own estimator, so
-    # the ledger, the budget stop and the analytics totals are approximate rather than
-    # structurally zero. The estimate is documented as an estimate — R31's metering was
-    # never a billing guarantee, and CONV-14 compares against a budget the tenant sets.
+    finally:
+        if not turn_settled:
+            # The consumer closed or cancelled us mid-stream (an SSE disconnect). The
+            # normal post-stream write never ran; record what the turn spent (the
+            # provider's own usage frame when it arrived, otherwise the estimator over
+            # the prompt and the tokens streamed so far) and drop the reservation in a
+            # fresh tenant session, because the request session may be closing. A
+            # failed write must never break the response that is already being torn down.
+            try:
+                _settle_aborted_turn(
+                    tenant_id=tenant_id,
+                    conversation_id=conversation_id,
+                    reservation_id=reservation_id,
+                    model=chosen_model,
+                    provider_name=served_by or getattr(provider, "key", None),
+                    messages=messages,
+                    parts=parts,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
+            except Exception:  # noqa: BLE001 - see above
+                logger.warning(
+                    "could not settle aborted turn (tenant=%s)", tenant_id
+                )
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:  # noqa: BLE001 - closing a dead stream is best effort
+                    logger.debug("provider stream close failed", exc_info=True)
+
+
+def _settle_aborted_turn(
+    *,
+    tenant_id: UUID,
+    conversation_id: UUID,
+    reservation_id: UUID,
+    model: str | None,
+    provider_name: str | None,
+    messages: list[ChatMessage],
+    parts: list[str],
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+) -> None:
+    """Record usage and release the reservation for a stream that ended before `final` (M8).
+
+    Called from ``_turn_events``'s ``finally`` when the generator is closed mid-stream:
+    the visitor disconnected (``GeneratorExit`` at the token yield) or the task was
+    cancelled, so the ordinary post-stream write never runs. Opens its own tenant
+    session because the request's session may already be tearing down; a provider
+    usage frame that arrived is stored verbatim, otherwise the repository's estimator
+    covers the prompt and the partial answer.
+    """
     if prompt_tokens is None:
         prompt_tokens = sum(count_tokens(m.content) for m in messages)
     if completion_tokens is None:
-        completion_tokens = count_tokens(answer)
-    assistant_id = _insert_message(
-        session,
-        tenant_id=tenant_id,
-        conversation_id=conversation_id,
-        role="assistant",
-        content=answer,
-        citations=citations,
-        suggestions=follow_ups,
-        model=chosen_model,
-        confidence=result.best_score,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        latency_ms=llm_latency_ms,
-    )
-    controls.record_usage(
-        session,
-        tenant_id=tenant_id,
-        conversation_id=conversation_id,
-        model=chosen_model,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        provider=served_by or getattr(provider, "key", None),
-    )
-    controls.record_provider_outcome(
-        session,
-        tenant_id=tenant_id,
-        conversation_id=conversation_id,
-        provider=served_by or getattr(provider, "key", None),
-        model=chosen_model,
-        outcome=controls.OUTCOME_SUCCESS,
-    )
-    # M8 / §4.6, §4.7. Cache only a clean, grounded answer that may be shared, and
-    # only after it is complete. The write runs off the event loop (`to_thread`) just
-    # as the lookup does, so a slow Redis cannot stall other visitors.
-    #
-    # Never store (§4.6), each blocking only the write and never the answer the
-    # visitor already has:
-    #   * the question or the answer carries an email or a phone number — the answer
-    #     is screened too because the answer is what gets stored;
-    #   * the answer came from a provider that is not the first in the chain, so a
-    #     fallback answer is not pinned for a day after the first choice recovers.
-    # Declines, handovers and degraded turns never reach this point; follow-up turns
-    # are excluded above (history present); a preview uses its own path and never
-    # calls this module.
-    first_choice = _first_choice_key(provider)
-    served_first = served_by is None or first_choice is None or served_by == first_choice
-    if cache_scope is None:
-        write_result, write_reason = "skipped", "disabled"
-    elif not served_first:
-        write_result, write_reason = "skipped", "fallback provider"
-    elif _has_personal_data(question) or _has_personal_data(answer):
-        write_result, write_reason = "skipped", "personal data"
-    else:
-        write_result, write_reason = await asyncio.to_thread(
-            controls.cache().put,
-            cache_scope,
-            {
-                "answer": answer,
-                "citations": citations,
-                "suggestions": follow_ups,
-                "confidence": round(result.best_score, 4),
-                "model": chosen_model,
-            },
+        completion_tokens = count_tokens("".join(parts))
+    with db_session.tenant_session(tenant_id) as fresh:
+        controls.record_usage(
+            fresh,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            provider=provider_name,
         )
-    obs_metrics.counters().record_cache_write(write_result, write_reason)
-    session.commit()
-    yield EVENT_FINAL, {
-        "message_id": str(assistant_id),
-        "visitor_message_id": str(visitor_message_id),
-        "declined": False,
-        "degraded": False,
-        "citations": citations,
-        "suggestions": follow_ups,
-        "confidence": round(result.best_score, 4),
-        "threshold": result.threshold,
-        "model": chosen_model,
-        # §17.4's contract has carried `usage` on `final` since WP-11 and has always
-        # sent `{}`; now the numbers exist, so the field says what the blueprint says
-        # it says. `reported` distinguishes the provider's own counts from this
-        # repository's estimate, because a consumer charting this deserves to know.
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "reported": usage_reported,
-        },
-    }
+        controls.release_budget(
+            fresh, tenant_id=tenant_id, reservation_id=reservation_id
+        )
+        fresh.commit()
 
 
 def history_messages(

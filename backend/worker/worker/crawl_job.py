@@ -15,15 +15,37 @@ from app.db.session import tenant_session
 from app.ingestion.crawler import crawl
 from app.ingestion.pipeline import ingest_html
 from app.knowledge import service as knowledge
+from app.security import url_guard
 
 from worker.ingest_job import _get_provider
 
 logger = logging.getLogger(__name__)
 
 
-async def crawl_source(ctx: dict, tenant_id: str, source_id: str, url: str) -> dict:
+async def crawl_source(
+    ctx: dict,
+    tenant_id: str,
+    source_id: str,
+    url: str,
+    allow_private: bool = False,
+) -> dict:
     tenant_uuid = UUID(tenant_id)
-    result = await crawl(url)
+    # Defence in depth: the crawler validates every URL it fetches, but a job
+    # argument is tenant-controlled and the worker image runs unattended. Reject
+    # a non-public URL before crawl() is even entered. ``allow_private`` is for
+    # tests only and is never read from the environment config.
+    try:
+        url_guard.validate_url(url, allow_private=allow_private, allowed_ports=None)
+    except url_guard.URLRejected:
+        logger.warning("crawl source %s refused: url is not a public target", source_id)
+        return {
+            "crawled": 0,
+            "created": 0,
+            "unchanged": 0,
+            "failed": [],
+            "skipped": [(url, "url-rejected")],
+        }
+    result = await crawl(url, allow_private=allow_private)
 
     created = unchanged = 0
     failures: list[dict[str, str]] = []

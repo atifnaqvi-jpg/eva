@@ -25,6 +25,7 @@ from app.config import (
     COOKIE_SECURE,
     SESSION_TTL_SECONDS,
 )
+from app.conversation import controls
 from app.security.client_ip import client_ip
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -77,6 +78,24 @@ def _client_ip(request: Request) -> str | None:
     return client_ip(request)
 
 
+def _rate_limit_auth(request: Request, *, email: str | None) -> None:
+    """Throttle login/registration before any password hash is computed (M5).
+
+    Must run before the service call: Argon2 is the expensive part of both routes,
+    and a limiter placed after it would still let an anonymous caller burn the hash
+    budget. Registration passes no email, so it is limited per IP only (a per-email
+    bucket on signup would be trivially fresh per address).
+    """
+    try:
+        controls.limiter().check_auth(ip=_client_ip(request), email=email)
+    except controls.RateLimited as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": {"code": exc.code, "message": "slow down"}},
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from None
+
+
 def _error(exc: AuthError) -> HTTPException:
     code = "invalid_request"
     if isinstance(exc, EmailAlreadyRegistered):
@@ -95,6 +114,7 @@ def _error(exc: AuthError) -> HTTPException:
 
 @router.post("/register", response_model=SessionResponse, status_code=201)
 def register(payload: RegisterRequest, request: Request, response: Response) -> SessionResponse:
+    _rate_limit_auth(request, email=None)
     try:
         identity, token = register_tenant(
             payload.email, payload.password, payload.tenant_name,
@@ -116,6 +136,7 @@ def register(payload: RegisterRequest, request: Request, response: Response) -> 
 def login_endpoint(
     payload: LoginRequest, request: Request, response: Response
 ) -> SessionResponse:
+    _rate_limit_auth(request, email=payload.email)
     try:
         identity, token = login(
             payload.email, payload.password,

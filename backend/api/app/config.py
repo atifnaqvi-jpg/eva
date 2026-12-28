@@ -11,15 +11,28 @@ import os
 # change means new chunks (re-ingestion), never in-place mutation (§16.1).
 EMBEDDING_DIM = int(os.environ.get("EMBEDDING_DIM", "1024"))
 
-# Runtime connection: non-superuser, subject to row-level security.
-APP_DATABASE_URL = os.environ.get(
-    "APP_DATABASE_URL", "postgresql+psycopg://eva_app:changeme@127.0.0.1:5432/eva"
-)
 
-# Owner connection, used only by Alembic.
-MIGRATION_DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql+psycopg://eva:changeme@127.0.0.1:5432/eva"
-)
+def required_env(name: str, value: str) -> str:
+    """Refuse an empty secret/config value with a clear message (THREAT-MODEL I48).
+
+    A committed fallback credential (the old ``changeme`` DSN) would be shared by
+    every deployment, so an unset value must fail at the point of use instead of
+    silently selecting a database.
+    """
+    if not value.strip():
+        raise RuntimeError(
+            f"{name} is required and has no default; set it in the environment "
+            "(see .env.example)."
+        )
+    return value
+
+
+# Runtime connection: non-superuser, subject to row-level security. No default:
+# `db.session` calls `required_env` when it builds the engine.
+APP_DATABASE_URL = os.environ.get("APP_DATABASE_URL", "")
+
+# Owner connection, used only by Alembic. Same rule as APP_DATABASE_URL.
+MIGRATION_DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 # Session-level GUC the RLS policies read (§16.3).
 TENANT_SETTING = "app.tenant_id"
@@ -79,6 +92,13 @@ EMBEDDING_QUERY_BACKEND = os.environ.get("EMBEDDING_QUERY_BACKEND", "local")
 EMBEDDING_QUERY_URL = os.environ.get("EMBEDDING_QUERY_URL", "")
 
 # --- Conversation / LLM (WP-11, WP-13) --------------------------------------
+# CONV-09: an idle conversation is closed rather than left `active`. A visitor who
+# walked away mid-question and comes back an hour later is starting a new
+# conversation, not continuing one: replaying that gap as history is misleading and
+# costs tokens for no benefit. Shared with the worker's idle-close sweep, which
+# cannot import `app.conversation.service` (the worker image has no FastAPI).
+SESSION_TIMEOUT_SECONDS = 30 * 60
+
 # An opaque "provider/model" string, exactly as LiteLLM spells it (CONV-11).
 # The turn loop passes it through without interpreting it, so switching providers
 # is a config change and not a code change.
