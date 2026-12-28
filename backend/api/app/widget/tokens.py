@@ -63,14 +63,18 @@ class TokenError(Exception):
     """
 
 
+_PLACEHOLDER_PREFIXES = ("changeme", "change-me", "change_me")
+
+
 def _secret() -> bytes:
     """The signing key. Absent means the feature is off, never a default key.
 
     A hardcoded fallback would be the worst bug in this file: every deployment would
-    share it, so anyone could mint a token for any tenant. Unset fails closed.
+    share it, so anyone could mint a token for any tenant. Unset fails closed, and so
+    does a placeholder copied from `.env.example` that happens to be long enough.
     """
     value = os.environ.get("WIDGET_TOKEN_SECRET", "").strip()
-    if len(value) < 32:
+    if len(value) < 32 or value.lower().startswith(_PLACEHOLDER_PREFIXES):
         raise TokenError("widget token secret is not configured")
     return value.encode()
 

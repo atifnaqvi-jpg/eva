@@ -28,6 +28,15 @@ PG_PASSWORD = os.environ.get("TEST_PG_PASSWORD", "changeme")
 APP_USER = "eva_app"
 APP_PASSWORD = os.environ.get("TEST_APP_DB_PASSWORD", "appsecret")
 
+# M13: app.config carries no usable DB default (THREAT-MODEL I48), so the suite
+# supplies an explicit app-role DSN before any test module imports app.db.session.
+# Per-module fixtures still reload config onto the migrated database.
+os.environ.setdefault(
+    "APP_DATABASE_URL",
+    f"postgresql+psycopg://{APP_USER}:{quote(APP_PASSWORD, safe='')}"
+    f"@{PG_HOST}:{PG_PORT}/{TEST_DB}",
+)
+
 
 def _admin_dsn(dbname: str) -> str:
     return (

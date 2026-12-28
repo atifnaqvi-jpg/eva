@@ -50,10 +50,11 @@ services:
           memory: 512m
     environment:
       REDIS_URL: redis://redis:6379/0
-      # The dev Caddy site is plain HTTP (see caddy/Caddyfile), and a `Secure`
-      # cookie is never sent back over http — logins would silently not persist.
-      # Set EVA_SESSION_COOKIE_SECURE=true whenever TLS is terminated in front.
-      SESSION_COOKIE_SECURE: ${EVA_SESSION_COOKIE_SECURE:-false}
+      # Secure is the default: the cookie must not travel over plain HTTP in any
+      # deployment where TLS terminates in front. A local plain-HTTP dev stack
+      # (caddy/Caddyfile on :80) opts out explicitly with EVA_SESSION_COOKIE_SECURE=false
+      # — see .env.example.
+      SESSION_COOKIE_SECURE: ${EVA_SESSION_COOKIE_SECURE:-true}
       # Embedding goes over the network: the API must never import torch (512 MiB
       # cap), so "local" would fail at the first FAQ. See PLAN 8.3.
       EMBEDDING_QUERY_BACKEND: remote
