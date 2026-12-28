@@ -957,3 +957,106 @@ def test_prometheus_and_admin_endpoints_agree(
             assert text_value == pytest.approx(sample["value"]), (
                 f"{family['name']} disagrees between /metrics and /summary"
             )
+
+# --------------------------------------------------------------------------- #
+# M10: label cardinality. The earlier alignment had a silent client-input path.
+# --------------------------------------------------------------------------- #
+
+
+def test_a_catch_all_route_does_not_echo_client_segments_into_the_label(
+    client: TestClient,
+) -> None:
+    """A `{path:path}` template matches variable-length paths; alignment guessed.
+
+    ``path_format`` for a catch-all is the shortened form (``/x/{rest}``), so the
+    difference between the path and the template is not an ``include_router``
+    prefix — it is client input. The old alignment filled the label with it:
+    ``/files/a/b/c`` became ``/files/a/files/{rest}``, i.e. a new series per URL.
+    """
+    from app.observability import metrics as obs_metrics
+
+    obs_metrics.counters().reset()
+    client.get("/api/v1/widget/loader.js")  # any templated/mounted path
+    # Drive the function directly with a synthetic catch-all route: the mounted
+    # widget is conditional, and the property under test is the alignment rule.
+    class CatchAll:
+        path = "/files/{rest:path}"
+        path_format = "/files/{rest}"
+        methods = {"GET"}
+
+    for raw in ("/a/b/c", "/tenant-one/secret-token", "/other/path"):
+        label = obs_metrics.route_template(
+            {"route": CatchAll(), "path": raw, "method": "GET"}
+        )
+        assert label == "/files/{rest}", label
+        assert "a" not in label.split("/")[1:] and "secret-token" not in label
+
+    # A matched route whose extra segments really are an include prefix still
+    # recovers it (the OPS-03 behaviour must not regress), and that prefix comes
+    # from FastAPI's effective route context rather than from the request path.
+    from fastapi import APIRouter, FastAPI
+
+    router = APIRouter(prefix="/conversations")
+
+    @router.get("/{conversation_id}")
+    def one(conversation_id: str) -> dict:
+        return {}
+
+    mini = FastAPI()
+    mini.include_router(router, prefix="/api/v1")
+    mini.add_middleware(obs_metrics.MetricsMiddleware)
+    obs_metrics.counters().reset()
+    assert TestClient(mini).get("/api/v1/conversations/abc").status_code == 200
+
+    requests, _ = obs_metrics.snapshot()
+    assert ("/api/v1/conversations/{conversation_id}", "GET", "200") in requests, requests
+
+
+def test_a_mounted_static_path_is_one_label(client: TestClient) -> None:
+    """A mount swallows the path; random paths must not each become a series."""
+    from app.observability import metrics as obs_metrics
+
+    obs_metrics.counters().reset()
+    # An unmatched/static path still folds to the fixed bucket; and even if a
+    # Mount-shaped scope reaches route_template, no client segment survives.
+    class Mounted:
+        path = "/widget"
+        path_format = "/widget/{path}"
+        methods = None
+
+    for raw in ("/widget/a", "/widget/random/abc123", "/widget/x.js"):
+        label = obs_metrics.route_template(
+            {"route": Mounted(), "path": raw, "method": "GET"}
+        )
+        assert label == "/widget/{path}", label
+
+
+def test_request_method_is_mapped_to_a_closed_vocabulary(
+    client: TestClient,
+) -> None:
+    """`scope["method"]` is a client token; the method label must be bounded."""
+    from app.observability import metrics as obs_metrics
+
+    obs_metrics.counters().reset()
+    # A custom method token would otherwise become its own series/escape hatch.
+    response = client.request("FOOBAR", "/metrics")
+    assert response.status_code in (404, 405)
+
+    requests, _ = obs_metrics.snapshot()
+    methods = {method for _, method, _ in requests}
+    assert methods <= {
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "OTHER"
+    }, methods
+    assert "FOOBAR" not in methods
+
+
+def test_the_request_counter_is_bounded() -> None:
+    """A long-lived process must not accumulate one series per ever-seen key."""
+    from app.observability import metrics as obs_metrics
+
+    counters = obs_metrics.Counters()
+    assert counters.MAX_REQUESTS is not None and counters.MAX_REQUESTS <= 10_000
+    for index in range(counters.MAX_REQUESTS * 2):
+        counters.record_request(f"/r{index}", "GET", 200)
+    assert len(counters.requests) <= counters.MAX_REQUESTS
+

@@ -22,9 +22,9 @@ Three assertions here are written to be able to fail rather than to look thoroug
   content, because ``audit_logs`` is append-only and never purged (R29) — a receipt
   quoting the conversation would deposit it in the one table nothing can delete, the
   same trap SEC-10's erasure route is built around;
-* the export is asserted to *still* carry the telemetry for a non-owner, because
-  widening the gate to the SAR mechanism (R32) would answer a legal request with a
-  partial record.
+* the export is asserted to *null* the same operational fields below owner and to
+  record a receipt when the owner's export does return them — the SAR export carries
+  the subject's conversation, not the model/latency/token facts (R32).
 
 Fixtures are synthetic throughout, per the confidentiality charter.
 """
@@ -55,6 +55,7 @@ PAGE_URL = "https://shop.example.test/debug-page"
 CONTENT_CANARY = "CANARY-message-content-must-not-be-audited"
 
 DEBUG_ACTION = "conversation.debug_viewed"
+EXPORT_TELEMETRY_ACTION = "conversation.telemetry_exported"
 
 
 def _admin(migrated_db: str) -> str:
@@ -186,14 +187,14 @@ def _set_role(migrated_db: str, user_id: str, role: str) -> None:
         conn.commit()
 
 
-def _debug_rows(migrated_db: str, tenant_id: str) -> list[dict]:
-    """Every debug receipt for this tenant, read from the table as the owner role."""
+def _audit_rows(migrated_db: str, tenant_id: str, action: str) -> list[dict]:
+    """Receipts for one action, read straight from the table as the owner role."""
     with psycopg.connect(_admin(migrated_db)) as conn:
         rows = conn.execute(
             "SELECT action, actor_user_id, entity_type, entity_id, detail, ip"
             " FROM audit_logs WHERE tenant_id = %s AND action = %s"
             " ORDER BY created_at",
-            (tenant_id, DEBUG_ACTION),
+            (tenant_id, action),
         ).fetchall()
     return [
         {
@@ -206,6 +207,11 @@ def _debug_rows(migrated_db: str, tenant_id: str) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def _debug_rows(migrated_db: str, tenant_id: str) -> list[dict]:
+    """Every debug receipt for this tenant, read from the table as the owner role."""
+    return _audit_rows(migrated_db, tenant_id, DEBUG_ACTION)
 
 
 # --- the owner gets the diagnostics -----------------------------------------
@@ -325,29 +331,94 @@ def test_transcript_view_keeps_telemetry_for_the_owner(
     assert turn["latency_ms"] == 412
 
 
-def test_export_still_carries_telemetry_for_a_viewer(
-    client: TestClient, subject: Subject, migrated_db: str
+@pytest.mark.parametrize("role", ["admin", "viewer"])
+def test_export_nulls_telemetry_below_owner(
+    client: TestClient, subject: Subject, migrated_db: str, role: str
 ) -> None:
-    """The SAR export (R32) is deliberately not narrowed by this row.
+    """The SAR export was a second door to the owner-only operational facts.
 
-    Gating it would answer a data-subject access request with a partial record. If a
-    later change routes the export through the same role check, this goes red and
-    the conflict gets a ruling instead of being discovered by a subject.
+    Transcript content, citations, confidence and the visitor identifiers stay:
+    the export is still a complete answer to the data-subject request. Only the
+    per-turn operational fields move, exactly as on ``GET /{id}``.
     """
     token = _login(client, subject.tenant["email"])
-    _set_role(migrated_db, subject.tenant["user_id"], "viewer")
+    _set_role(migrated_db, subject.tenant["user_id"], role)
 
     _as(client, token)
-    payload = client.get(
+    response = client.get(
         f"/api/v1/conversations/{subject.conversation_id}/export",
         params={"format": "json"},
-    ).json()
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
 
     message = payload["messages"][0]
+    assert message["model"] is None
+    assert message["latency_ms"] is None
+    assert message["prompt_tokens"] is None
+    assert message["completion_tokens"] is None
+    # Not gated, and asserted so the narrowing cannot drift into the product.
+    assert message["content"] == CONTENT_CANARY
+    assert message["confidence"] == 0.82
+    assert message["citations"][0]["title"] == "Shipping Policy"
+    assert payload["conversation"]["visitor_email"] == VISITOR_EMAIL
+    # No telemetry was returned, so no telemetry-access receipt was written.
+    assert (
+        _audit_rows(migrated_db, subject.tenant["tenant_id"], EXPORT_TELEMETRY_ACTION)
+        == []
+    )
+
+
+def test_export_keeps_telemetry_for_the_owner(
+    client: TestClient, subject: Subject
+) -> None:
+    _as(client, _login(client, subject.tenant["email"]))
+    response = client.get(
+        f"/api/v1/conversations/{subject.conversation_id}/export",
+        params={"format": "json"},
+    )
+    assert response.status_code == 200, response.text
+    message = response.json()["messages"][0]
     assert message["model"] == "synthetic-model"
     assert message["latency_ms"] == 412
     assert message["prompt_tokens"] == 120
-    assert payload["conversation"]["visitor_email"] == VISITOR_EMAIL
+    assert message["completion_tokens"] == 40
+
+
+def test_owner_export_records_an_audit_receipt_with_counts_only(
+    client: TestClient, subject: Subject, migrated_db: str
+) -> None:
+    """Returning the operational fields is an auditable access (OPS-11, §22)."""
+    _as(client, _login(client, subject.tenant["email"]))
+    assert (
+        client.get(
+            f"/api/v1/conversations/{subject.conversation_id}/export",
+            params={"format": "json"},
+        ).status_code
+        == 200
+    )
+
+    rows = _audit_rows(
+        migrated_db, subject.tenant["tenant_id"], EXPORT_TELEMETRY_ACTION
+    )
+    assert len(rows) == 1, "a telemetry-bearing export must leave exactly one receipt"
+    row = rows[0]
+    assert row["actor_user_id"] == subject.tenant["user_id"]
+    assert row["entity_type"] == "conversation"
+    assert row["entity_id"] == subject.conversation_id
+    assert set(row["detail"]) == {"messages", "format"}
+    assert row["detail"] == {"messages": 1, "format": "json"}
+    serialised = json.dumps(row["detail"], sort_keys=True, default=str)
+    for secret in (CONTENT_CANARY, VISITOR_NAME, VISITOR_EMAIL, VISITOR_SESSION, PAGE_URL):
+        assert secret not in serialised, f"audit detail recorded {secret!r}"
+
+    # Read back through a second request: an uncommitted receipt dies with its session.
+    logs = client.get("/api/v1/audit-logs").json()
+    assert any(
+        entry["action"] == EXPORT_TELEMETRY_ACTION
+        and entry["entity_id"] == subject.conversation_id
+        for entry in logs
+    ), "the export receipt exists only inside the request's session"
 
 
 # --- tenant isolation -------------------------------------------------------

@@ -26,15 +26,17 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 
+from app.audit.service import Action, record
 from app.auth.dependencies import RequireViewer, ScopedSession
 from app.handover.transcript import compile_transcript
 from app.observability import logs as obs_logs
 from app.rbac.policy import Role, at_least
+from app.security.client_ip import client_ip
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -439,6 +441,7 @@ def get_conversation(
 @router.get("/{conversation_id}/export")
 def export_conversation(
     conversation_id: str,
+    request: Request,
     user: RequireViewer,
     session: ScopedSession,
     format: Literal["txt", "json"] = Query(default="txt"),
@@ -451,10 +454,17 @@ def export_conversation(
     form is the same transcript the view shows, followed by the sections the
     transcript renderer omits by design (CSAT, handover provenance).
 
+    The per-turn operational fields (``model``, ``latency_ms``, the token counts)
+    are answered as ``null`` below the owner role (M9, §22), matching
+    ``GET /{id}``. Returning them to the owner is itself an audited access: one
+    receipt with counts only, committed explicitly because ``tenant_session`` never
+    commits on its own.
+
     Streamed rather than buffered because R32 has no size ceiling and a long
     conversation would otherwise be assembled whole in memory.
     """
     cid = _uuid(conversation_id, "conversation_id")
+    telemetry = at_least(user.role, Role.OWNER)
     data = _load(session, user.tenant_id, cid)
     row, messages, files = data["row"], data["messages"], data["files"]
     filename = f"conversation-{cid}.{format}"
@@ -494,10 +504,10 @@ def export_conversation(
                     "content": m["content"],
                     "citations": m["citations"] or [],
                     "confidence": m["confidence"],
-                    "model": m["model"],
-                    "latency_ms": m["latency_ms"],
-                    "prompt_tokens": m["prompt_tokens"],
-                    "completion_tokens": m["completion_tokens"],
+                    "model": m["model"] if telemetry else None,
+                    "latency_ms": m["latency_ms"] if telemetry else None,
+                    "prompt_tokens": m["prompt_tokens"] if telemetry else None,
+                    "completion_tokens": m["completion_tokens"] if telemetry else None,
                     "created_at": _iso(m["created_at"]),
                     "feedback": m["feedback"],
                     "feedback_comment": m["feedback_comment"],
@@ -528,6 +538,21 @@ def export_conversation(
             [_render(row, messages), _txt_extras(row, messages, files)]
         )
         media = "text/plain; charset=utf-8"
+
+    if telemetry:
+        record(
+            session,
+            tenant_id=user.tenant_id,
+            action=Action.CONVERSATION_TELEMETRY_EXPORTED,
+            entity_type="conversation",
+            entity_id=cid,
+            actor_user_id=user.user_id,
+            detail={"messages": len(messages), "format": format},
+            ip=client_ip(request),
+        )
+        # `tenant_session` closes without committing, so the receipt would exist
+        # only inside this request and the export would still answer 200.
+        session.commit()
 
     return StreamingResponse(
         stream,

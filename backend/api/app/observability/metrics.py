@@ -234,6 +234,9 @@ class Counters:
     changes; recorded in PLAN §8.38.
     """
 
+    # Closed vocabulary for the HTTP method label; any other client token is OTHER.
+    MAX_REQUESTS = 1024
+
     requests: dict[tuple[str, str, str], int] = field(default_factory=dict, repr=False)
     streams_started: int = 0
     streams_completed: int = 0
@@ -248,7 +251,15 @@ class Counters:
     def record_request(self, route: str, method: str, status: int) -> None:
         with self._lock:
             key = (route, method, str(status))
-            self.requests[key] = self.requests.get(key, 0) + 1
+            current = self.requests.get(key)
+            if current is not None:
+                self.requests[key] = current + 1
+                return
+            if len(self.requests) >= self.MAX_REQUESTS:
+                # Evict the oldest series so a long-lived process is bounded even
+                # if a new (route, method, status) triple appears every request.
+                self.requests.pop(next(iter(self.requests)))
+            self.requests[key] = 1
 
     def record_cache_lookup(self, result: str) -> None:
         with self._lock:
@@ -802,34 +813,64 @@ def record_request(route: str, method: str, status: int) -> None:
     counters().record_request(route, method, status)
 
 
-def route_template(scope: Any) -> str:
-    """The matched route's template, including the prefix `include_router` added.
+_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
-    Starlette's ``path_format`` keeps the ``APIRouter`` prefix but **drops the
-    ``include_router`` one** (measured on fastapi 0.163.1: a request to
-    ``/api/v1/conversations/<id>`` reports ``/conversations/{conversation_id}``). Using
-    it raw would label two routers mounted at different prefixes with the same internal
-    path — ``/api/v1/widget/x`` and ``/api/v1/x`` — as one series, silently merging
-    unrelated traffic and producing a graph that looks plausible and is wrong.
 
-    The prefix is therefore recovered from the request path by aligning the template's
-    trailing segments, which is exact because ``include_router`` only ever prepends.
-    A template whose segment count cannot be aligned (a ``{path:path}`` converter
-    swallowing slashes) falls back to the template alone rather than guessing.
+def request_method(scope: Any) -> str:
+    """The method label: a route's declared method, or OTHER.
+
+    ``scope["method"]`` is a client-supplied token. Labelling on it directly would
+    let any custom verb create its own series, so the label comes from a closed set.
+    When a route is known, only that route's methods are permitted (HEAD rides with
+    GET); anything else is ``OTHER``.
     """
+    raw = str(scope.get("method") or "-").upper()
     route = scope.get("route")
-    template = getattr(route, "path_format", None) or getattr(route, "path", None)
+    methods = getattr(route, "methods", None)
+    if methods:
+        allowed = {str(method).upper() for method in methods}
+        if "GET" in allowed:
+            allowed.add("HEAD")
+    else:
+        allowed = _HTTP_METHODS
+    return raw if raw in allowed else "OTHER"
+
+
+def route_template(scope: Any) -> str:
+    """The matched route's template — never a client path segment.
+
+    FastAPI 0.163.1's effective route context carries the *full* template including
+    every ``include_router`` prefix (measured: ``/api/v1/conversations/<id>`` ->
+    ``/api/v1/conversations/{conversation_id}``), while ``scope["route"].path_format``
+    drops that prefix. The effective context is therefore preferred and no prefix is
+    reconstructed from the request path: aligning against the actual path gave a
+    catch-all (``{path:path}`` / a ``Mount``) one series per URL, i.e. client input
+    in a label. Whenever the actual path does not line up segment-for-segment with
+    the template, the template alone is returned.
+    """
+    effective = (scope.get("fastapi") or {}).get("effective_route_context")
+    route = scope.get("route")
+    template = getattr(effective, "path_format", None)
+    if not template:
+        template = getattr(route, "path_format", None) or getattr(route, "path", None)
     if not template:
         return "(unmatched)"
+
+    raw_paths = (
+        getattr(route, "path", None),
+        getattr(getattr(effective, "original_route", None), "path", None),
+    )
+    if "{path}" in template or any(
+        isinstance(path, str) and ":path}" in path for path in raw_paths
+    ):
+        return template
 
     actual = scope.get("path", "")
     template_segments = template.strip("/").split("/")
     actual_segments = actual.strip("/").split("/") if actual.strip("/") else []
-    extra = len(actual_segments) - len(template_segments)
-    if extra < 0:
+    if len(actual_segments) != len(template_segments):
         return template
-    prefix = actual_segments[:extra]
-    return "/" + "/".join([*prefix, *template_segments])
+    return template
 
 
 class MetricsMiddleware:
@@ -864,4 +905,4 @@ class MetricsMiddleware:
         try:
             await self.app(scope, receive, capture)
         finally:
-            record_request(route_template(scope), scope.get("method", "-"), status)
+            record_request(route_template(scope), request_method(scope), status)
