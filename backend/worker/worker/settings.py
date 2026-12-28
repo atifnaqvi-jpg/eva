@@ -7,7 +7,7 @@ from app.observability import logs as obs_logs
 from worker.alert_job import check_alerts
 from worker.crawl_job import crawl_source
 from worker.ingest_job import ingest_document
-from worker.purge_job import purge_expired
+from worker.purge_job import close_idle_conversations, purge_expired
 
 # OPS-01. arq configures logging from its CLI before any of our code runs, so a
 # `configure()` in `on_startup` would leave the worker's own banner — the first lines
@@ -21,7 +21,10 @@ async def ping(ctx: dict) -> str:
 
 
 class WorkerSettings:
-    functions = [ping, ingest_document, crawl_source, purge_expired, check_alerts]
+    functions = [
+        ping, ingest_document, crawl_source, purge_expired, close_idle_conversations,
+        check_alerts,
+    ]
     redis_settings = RedisSettings.from_dsn(
         os.environ.get("REDIS_URL", "redis://redis:6379/0")
     )
@@ -39,5 +42,13 @@ class WorkerSettings:
     # would be a new supply-chain surface for one query a minute.
     cron_jobs = [
         cron(purge_expired, hour=3, minute=15, unique=True),
+        # Every five minutes: the idle timeout is 30 minutes, so a tighter schedule
+        # would add no correctness and a daily one would leave an abandoned
+        # conversation `active` for up to a day.
+        cron(
+            close_idle_conversations,
+            minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55},
+            unique=True,
+        ),
         cron(check_alerts, second=0, unique=True),
     ]

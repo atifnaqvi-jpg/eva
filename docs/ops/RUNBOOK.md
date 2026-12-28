@@ -68,7 +68,9 @@ deployment, not a bug in the script.
 
 `OPS09_KEEP` is opt-in: pruning is off unless it is set, because the retention number is
 a policy value that the DPA still carries as `[[FILL: backup_retention]]`. Pick it, write
-it into the DPA, then set it here.
+it into the DPA, then set it here. The script reads it as the default for `--keep`; an
+explicit `--keep` overrides it, and a malformed or non-positive value exits 2 rather than
+silently leaving backups unpruned.
 
 ## Restore to a fresh box
 

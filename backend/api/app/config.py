@@ -79,6 +79,13 @@ EMBEDDING_QUERY_BACKEND = os.environ.get("EMBEDDING_QUERY_BACKEND", "local")
 EMBEDDING_QUERY_URL = os.environ.get("EMBEDDING_QUERY_URL", "")
 
 # --- Conversation / LLM (WP-11, WP-13) --------------------------------------
+# CONV-09: an idle conversation is closed rather than left `active`. A visitor who
+# walked away mid-question and comes back an hour later is starting a new
+# conversation, not continuing one: replaying that gap as history is misleading and
+# costs tokens for no benefit. Shared with the worker's idle-close sweep, which
+# cannot import `app.conversation.service` (the worker image has no FastAPI).
+SESSION_TIMEOUT_SECONDS = 30 * 60
+
 # An opaque "provider/model" string, exactly as LiteLLM spells it (CONV-11).
 # The turn loop passes it through without interpreting it, so switching providers
 # is a config change and not a code change.

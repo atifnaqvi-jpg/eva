@@ -36,7 +36,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.audit import service as audit
-from app.config import LLM_DEFAULT_MODEL
+from app.config import LLM_DEFAULT_MODEL, SESSION_TIMEOUT_SECONDS
 from app.conversation import prompt as prompt_builder
 from app.handover import service as handover
 from app.conversation import controls
@@ -62,12 +62,6 @@ UNAVAILABLE_MESSAGE = (
     "I'm having trouble answering right now. I can pass your question to the team "
     "and someone will get back to you."
 )
-
-# CONV-09: an idle conversation is closed rather than left `active`. A visitor who
-# walked away mid-question and comes back an hour later is starting a new
-# conversation, not continuing one: replaying that gap as history is misleading and
-# costs tokens for no benefit.
-SESSION_TIMEOUT_SECONDS = 30 * 60
 
 EVENT_TOKEN = "token"
 EVENT_FINAL = "final"

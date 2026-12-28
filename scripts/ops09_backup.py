@@ -953,6 +953,33 @@ def run_drill(dest: Path, *, name: str | None, live: str, keep_scratch: bool) ->
 # --- cli -----------------------------------------------------------------------
 
 
+def _env_keep() -> int | None:
+    """Default ``--keep`` from ``OPS09_KEEP``, parsed strictly.
+
+    The runbook documents ``OPS09_KEEP`` as the operator's backup retention setting
+    (``docs/ops/RUNBOOK.md``), so a set value must actually prune. A malformed or
+    non-positive value fails closed rather than silently disabling pruning or
+    inventing a number: a backup-retention control that looks active and is not is
+    worse than an unset one.
+    """
+    raw = os.environ.get("OPS09_KEEP")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise BackupError(
+            f"OPS09_KEEP must be a whole number, got {raw!r}; "
+            "unset it to keep every backup"
+        ) from None
+    if value < 1:
+        raise BackupError(
+            f"OPS09_KEEP must be at least 1, got {value}; "
+            "unset it to keep every backup"
+        )
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("action", choices=("backup", "verify", "drill"))
@@ -962,7 +989,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-encrypt", action="store_true",
                         help="write a plaintext dump (local drill only)")
     parser.add_argument("--keep", type=int, default=None,
-                        help="keep only the N newest backup sets (default: keep all)")
+                        help="keep only the N newest backup sets "
+                             "(default: OPS09_KEEP, else keep all)")
     parser.add_argument("--keep-scratch", action="store_true",
                         help="leave the restored database in place for inspection")
     parser.add_argument("--live", default=os.environ.get("POSTGRES_DB", "eva"),
@@ -971,8 +999,11 @@ def main(argv: list[str] | None = None) -> int:
 
     dest = backup_dir(args.dest)
     try:
+        # CLI overrides the environment; parse OPS09_KEEP only when --keep was not
+        # passed, so a malformed env value cannot defeat an explicit operator choice.
+        keep = args.keep if args.keep is not None else _env_keep()
         if args.action == "backup":
-            return run_backup(dest, args.dbname, encrypt=not args.no_encrypt, keep=args.keep)
+            return run_backup(dest, args.dbname, encrypt=not args.no_encrypt, keep=keep)
         if args.action == "verify":
             return run_verify(dest, name=args.name)
         return run_drill(dest, name=args.name, live=args.live, keep_scratch=args.keep_scratch)

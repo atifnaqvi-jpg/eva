@@ -12,7 +12,10 @@ what it claims, so this job is written to be checkable rather than merely to run
 * **Only finished conversations are eligible.** An ``active`` conversation is one
   somebody may still be having, so it is kept however old it is; the retention clock
   starts at ``last_activity_at``, not at creation, or a long support thread would be
-  deleted mid-conversation.
+  deleted mid-conversation. An abandoned conversation would otherwise stay ``active``
+  forever, because the next-read close in ``conversation.service`` only fires if the
+  visitor comes back, so ``close_idle_conversations`` materialises that same timeout
+  first and the daily purge then sees a normal finished conversation.
 * **It reports what it deleted, per tenant.** The job's return value is the audit
   trail: a test and an operator can both assert that rows went away, and a purge that
   quietly deletes nothing is indistinguishable from a bug until something is reported.
@@ -50,6 +53,7 @@ import logging
 from sqlalchemy import text
 
 from app.audit.service import Action, record
+from app.config import SESSION_TIMEOUT_SECONDS
 from app.db.session import tenant_session
 from app.observability import logs as obs_logs
 from app.retention import policy
@@ -121,6 +125,57 @@ def _tenants(session) -> list[dict]:
         {"id": row["id"], "days": policy.settings(row["settings"])["conversation_days"]}
         for row in rows
     ]
+
+
+async def close_idle_conversations(ctx: dict) -> dict:
+    """Close active conversations whose last activity is past the idle timeout.
+
+    This is the scheduled half of CONV-09. The turn loop already closes an idle
+    conversation on its next read; nothing closes one whose visitor never came back,
+    so it would remain ``active`` forever and the retention purge would keep it
+    forever. Materialising the same timeout here leaves the purge's eligibility rule
+    untouched: only finished conversations are deleted, but an abandoned one now
+    becomes finished.
+
+    Each tenant is opened in its own ``tenant_session`` because the worker connects
+    as ``eva_app`` and is subject to RLS; a cross-tenant UPDATE would silently match
+    nothing. The timeout is the same constant the turn loop uses, read from
+    ``app.config`` because ``app.conversation.service`` is not importable in the
+    worker image (it pulls in FastAPI).
+    """
+    from app.db.session import SessionLocal
+
+    with SessionLocal() as session:
+        session.begin()
+        tenants = _tenants(session)
+        session.commit()
+
+    closed_total = 0
+    per_tenant: dict[str, int] = {}
+
+    for tenant in tenants:
+        with obs_logs.scoped(tenant_id=tenant["id"]):
+            with tenant_session(tenant["id"]) as session:
+                result = session.execute(
+                    text(
+                        "UPDATE conversations"
+                        "   SET status = 'closed', ended_at = now()"
+                        " WHERE tenant_id = :tenant_id"
+                        "   AND status = 'active'"
+                        "   AND last_activity_at < now() - make_interval(secs => :seconds)"
+                    ),
+                    {"tenant_id": tenant["id"], "seconds": SESSION_TIMEOUT_SECONDS},
+                )
+                closed = result.rowcount or 0
+                session.commit()
+                if closed:
+                    logger.info("idle close: %d conversation(s) closed", closed)
+        per_tenant[tenant["id"]] = closed
+        closed_total += closed
+
+    report = {"tenants": len(tenants), "closed": closed_total, "per_tenant": per_tenant}
+    logger.info("idle close: %s", report)
+    return report
 
 
 async def purge_expired(ctx: dict) -> dict:

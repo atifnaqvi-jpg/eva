@@ -481,6 +481,60 @@ def test_pruning_is_off_unless_asked(tmp_path) -> None:
     assert len(list(tmp_path.glob("eva-*.json"))) == 2
 
 
+def test_ops09_keep_is_the_default_for_keep(tmp_path, monkeypatch) -> None:
+    """The runbook documents OPS09_KEEP as the retention control; it must be read."""
+    monkeypatch.setenv("OPS09_KEEP", "2")
+    seen: dict = {}
+
+    def fake_backup(dest, dbname, *, encrypt, keep):
+        seen["keep"] = keep
+        return 0
+
+    import unittest.mock as mock
+
+    with mock.patch.object(ops, "run_backup", fake_backup):
+        rc = ops.main(["backup", "--dest", str(tmp_path)])
+    assert rc == 0
+    assert seen["keep"] == 2
+
+
+def test_cli_keep_overrides_ops09_keep(tmp_path, monkeypatch) -> None:
+    """An explicit flag is the operator's decision for this run and wins."""
+    monkeypatch.setenv("OPS09_KEEP", "2")
+    seen: dict = {}
+
+    def fake_backup(dest, dbname, *, encrypt, keep):
+        seen["keep"] = keep
+        return 0
+
+    import unittest.mock as mock
+
+    with mock.patch.object(ops, "run_backup", fake_backup):
+        rc = ops.main(["backup", "--dest", str(tmp_path), "--keep", "7"])
+    assert rc == 0
+    assert seen["keep"] == 7
+
+
+@pytest.mark.parametrize("raw", ["abc", "", "0", "-3"])
+def test_a_malformed_ops09_keep_fails_closed(monkeypatch, capsys, raw) -> None:
+    """A broken retention setting must not read as "keep everything"."""
+    monkeypatch.setenv("OPS09_KEEP", raw)
+    called = False
+
+    def fake_backup(dest, dbname, *, encrypt, keep):
+        nonlocal called
+        called = True
+        return 0
+
+    import unittest.mock as mock
+
+    with mock.patch.object(ops, "run_backup", fake_backup):
+        rc = ops.main(["backup", "--dest", "/tmp/eva-ops09-malformed"])
+    assert rc == 2
+    assert called is False
+    assert "OPS09_KEEP" in capsys.readouterr().err
+
+
 def test_pruning_keeps_whole_sets_together(tmp_path) -> None:
     """A set is five differently-suffixed files; pruning one of them is a broken backup."""
     stems = ["eva-20261116T024500Z", "eva-20261117T024500Z", "eva-20261118T024500Z"]

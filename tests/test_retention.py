@@ -24,6 +24,7 @@ import asyncio
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 os.environ.setdefault("ARGON2_MEMORY_KIB", "32")
 os.environ.setdefault("ARGON2_TIME_COST", "1")
@@ -36,7 +37,7 @@ from sqlalchemy.engine import URL
 
 from conftest import APP_PASSWORD, APP_USER, PG_HOST, PG_PORT, _admin_dsn
 from app.retention import policy
-from worker.purge_job import purge_expired
+from worker.purge_job import close_idle_conversations, purge_expired
 
 
 def _app_url(db: str) -> str:
@@ -473,3 +474,86 @@ def test_the_receipt_and_the_delete_commit_together(migrated_db: str, app_sessio
         assert _exists(conn, stale), "the delete rolled back with the receipt"
         assert _receipts(conn, tenant) == [], "no receipt may claim a purge that did not commit"
         _drop_tenants(conn, [tenant])
+
+
+# --- M11: abandoned active conversations become eligible for retention ---------
+
+
+def _state(conn, conv_id) -> tuple[str, object]:
+    row = conn.execute(
+        "SELECT status, ended_at FROM conversations WHERE id = %s", (conv_id,)
+    ).fetchone()
+    return row[0], row[1]
+
+
+@pytest.mark.usefixtures("migrated_db")
+def test_an_abandoned_active_conversation_is_closed_then_purged(
+    migrated_db: str, app_sessions
+) -> None:
+    """The next-read timeout only fires if the visitor returns; this sweep does not wait.
+
+    An abandoned ``active`` conversation would otherwise skip the retention purge
+    forever. The sweep materialises the idle timeout as ``closed`` + ``ended_at`` and
+    the normal purge then deletes it once the tenant's window has passed.
+    """
+    tenant = uuid.uuid4()
+    with psycopg.connect(_admin_dsn(migrated_db)) as conn:
+        conn.execute("INSERT INTO tenants (id, name) VALUES (%s, %s)", (tenant, "idle-tenant"))
+        conn.execute(
+            "UPDATE tenants SET settings = %s::jsonb WHERE id = %s",
+            ('{"retention": {"conversation_days": 1}}', str(tenant)),
+        )
+        abandoned = _seed(conn, tenant, status="active", age_days=30)
+
+        report = asyncio.run(close_idle_conversations({}))
+        assert report["per_tenant"][str(tenant)] == 1
+        status, ended_at = _state(conn, abandoned)
+        assert status == "closed", "an idle active conversation must be materialised as closed"
+        assert ended_at is not None, "closing an idle conversation stamps ended_at"
+
+        asyncio.run(purge_expired({}))
+        assert not _exists(conn, abandoned), "once finished it is past the window and purged"
+        _drop_tenants(conn, [tenant])
+
+
+@pytest.mark.usefixtures("migrated_db")
+def test_a_recent_active_conversation_is_untouched_by_the_idle_sweep(
+    migrated_db: str, app_sessions
+) -> None:
+    """Only activity older than CONV-09's timeout may be closed."""
+    tenant = uuid.uuid4()
+    with psycopg.connect(_admin_dsn(migrated_db)) as conn:
+        conn.execute("INSERT INTO tenants (id, name) VALUES (%s, %s)", (tenant, "live-tenant"))
+        recent = _seed(conn, tenant, status="active", age_days=(10 / 1440))
+
+        report = asyncio.run(close_idle_conversations({}))
+        assert report["per_tenant"][str(tenant)] == 0
+        status, ended_at = _state(conn, recent)
+        assert status == "active", "a visitor active within the timeout is still in progress"
+        assert ended_at is None
+        _drop_tenants(conn, [tenant])
+
+
+def test_the_sweep_uses_the_turn_loop_timeout_constant() -> None:
+    """Two copies of 1800 would drift; the sweep imports the turn loop's value."""
+    from app import config
+    from app.conversation import service
+    from worker import purge_job
+
+    assert config.SESSION_TIMEOUT_SECONDS == 30 * 60
+    assert service.SESSION_TIMEOUT_SECONDS == config.SESSION_TIMEOUT_SECONDS
+    assert purge_job.SESSION_TIMEOUT_SECONDS == config.SESSION_TIMEOUT_SECONDS
+    for module in (service, purge_job):
+        source = Path(module.__file__).read_text()
+        assert "SESSION_TIMEOUT_SECONDS = 30 * 60" not in source, (
+            "a second literal would drift from app.config"
+        )
+
+
+def test_the_idle_sweep_is_registered_as_a_worker_cron() -> None:
+    """A job nothing schedules never runs in production."""
+    from worker.settings import WorkerSettings
+
+    names = {job.name: job for job in WorkerSettings.cron_jobs}
+    assert "cron:close_idle_conversations" in names
+    assert "close_idle_conversations" in [f.__name__ for f in WorkerSettings.functions]
