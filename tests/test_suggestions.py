@@ -120,6 +120,48 @@ def test_settings_normalises_a_malformed_jsonb_row() -> None:
 # --- dynamic follow-ups in the turn loop -----------------------------------
 
 
+def test_suggestion_prompt_includes_recent_conversation() -> None:
+    from app.conversation.llm import ChatMessage
+
+    history = [
+        ChatMessage(role="user", content="How much does a panel upgrade cost?"),
+        ChatMessage(role="assistant", content="Panel upgrades start from $1,200."),
+    ]
+    prompt = suggestions.suggestion_prompt(
+        question="Is the inspection included?", answer="Yes.", history=history
+    )
+    joined = "\n".join(message.content for message in prompt)
+    assert "CONVERSATION" in joined
+    assert "How much does a panel upgrade cost?" in joined
+
+
+def test_follow_up_suggestions_see_the_conversation(client, tenant, published_bot) -> None:
+    """A second turn's suggestion prompt carries the first turn's question and answer."""
+    conversation_id = _start(client, published_bot["bot_id"])
+    provider = SuggestionProvider(
+        reply="Standard shipping takes 3-5 business days.",
+        chips=["Can I track my order?", "Do you ship internationally?"],
+    )
+    _run_turn(
+        client,
+        tenant_id=tenant["tenant_id"],
+        conversation_id=conversation_id,
+        question="How long does standard shipping take?",
+        provider=provider,
+    )
+    _run_turn(
+        client,
+        tenant_id=tenant["tenant_id"],
+        conversation_id=conversation_id,
+        question="How long does standard shipping take?",
+        provider=provider,
+    )
+    last = provider.suggestion_requests[-1][1].content
+    assert "CONVERSATION" in last
+    assert "How long does standard shipping take?" in last
+    assert "Standard shipping takes 3-5 business days." in last
+
+
 def test_answer_carries_generated_follow_ups(client, tenant, published_bot) -> None:
     conversation_id = _start(client, published_bot["bot_id"])
     provider = SuggestionProvider(

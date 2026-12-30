@@ -254,6 +254,7 @@ async def _follow_ups(
     question: str,
     answer: str,
     declined: bool,
+    history: list | None = None,
 ) -> list[str]:
     """Dynamic chips for the turn, or the owner's curated list.
 
@@ -274,6 +275,7 @@ async def _follow_ups(
         question=question,
         answer=answer,
         fallback=proactive,
+        history=history,
     )
 
 
@@ -883,6 +885,7 @@ async def _turn_events(
             question=question,
             answer=answer,
             declined=False,
+            history=history,
         )
         # OPS-12. Real counts when the provider reports them (it does once the request asks
         # for `stream_options.include_usage`); otherwise the repository's own estimator, so
