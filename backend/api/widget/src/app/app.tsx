@@ -85,14 +85,15 @@ a.chip:hover{background:#f3f4f6}
    reserving height above the composer. As a sibling band it ate ~110px of a 560px frame
    on every turn, including after an answer, which is when the conversation matters most. */
 .sugg{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
-/* Wrapped, capped at half the rail: three chips take two rows and all stay visible.
-   A single sideways-scrolling row hid the third chip behind an invisible edge. */
+/* Wrapped, and never clipped: a chip shows its whole question. The old 2-line
+   clamp hid the end of longer generated follow-ups, so the visitor could not read
+   what they were being offered. Chips size to their text and fall onto the next
+   row when the rail is full; max-width keeps a long chip inside the rail. */
 .sugg button{background:#fff;border:1px solid #d1d5db;border-radius:999px;
       padding:9px 12px;font-size:13px;cursor:pointer;min-height:44px;
-      flex:1 1 calc(50% - 6px);max-width:calc(50% - 3px);
+      flex:0 1 auto;max-width:100%;
       text-align:left;line-height:1.25;
-      overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;
-      -webkit-box-orient:vertical}
+      white-space:normal;overflow-wrap:anywhere}
 .sugg button:hover{background:#f3f4f6}
 form{display:flex;gap:8px;padding:10px 14px;border-top:1px solid #e5e7eb;align-items:flex-end}
 textarea{flex:1;resize:none;border:1px solid #d1d5db;border-radius:10px;padding:9px 11px;font:inherit;max-height:96px;min-height:44px}

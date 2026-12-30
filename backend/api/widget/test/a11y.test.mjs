@@ -103,6 +103,16 @@ test("no touch target is defined under 44px (WIDG-10)", () => {
   }
 });
 
+test("suggested-question chips are not clipped (WIDG-10 follow-up)", () => {
+  // A 2-line clamp with overflow:hidden cut the end of longer follow-ups
+  // ("Is the emergency line a different number from the ... office?").
+  const rule = APP.match(/\.sugg button\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(rule.length > 0, "the .sugg button rule is missing");
+  assert.doesNotMatch(rule, /-webkit-line-clamp/, "suggestion chips clamp their text");
+  assert.doesNotMatch(rule, /overflow:\s*hidden/, "suggestion chips hide overflow");
+  assert.match(rule, /max-width:\s*100%/);
+});
+
 test("a mobile sheet is defined for small viewports (WIDG-10)", () => {
   assert.match(APP, /@media \(max-width:480px\)/);
   assert.match(APP, /100dvh/);
