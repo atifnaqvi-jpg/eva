@@ -11,7 +11,7 @@ Two rules shape this file:
 """
 
 import uuid
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -111,21 +111,7 @@ def _embedder():
     return default_embedder()
 
 
-@router.post("/uploads", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
-async def upload(
-    user: RequireAdmin,
-    session: ScopedSession,
-    request: Request,
-    filename: str = Query(min_length=1, max_length=255),
-) -> UploadResponse:
-    """Upload raw file bytes with the name in ``?filename=``.
-
-    ARCHITECTURE 17.3 describes a multipart upload. Multipart parsing in FastAPI
-    needs ``python-multipart``, which is not an approved runtime dependency
-    (G3), so this endpoint takes the body directly instead — the bytes are
-    identical and no capability is lost. Streaming in chunks bounds memory: a
-    client cannot make the API buffer an arbitrarily large body.
-    """
+async def _read_upload(request: Request) -> bytes:
     payload = bytearray()
     async for chunk in request.stream():
         payload.extend(chunk)
@@ -147,9 +133,12 @@ async def upload(
             detail={"error": {"code": "file_too_large",
                               "message": f"limit is {MAX_UPLOAD_BYTES} bytes"}},
         )
+    return payload
 
+
+def _parse_document(filename: str, payload: bytes):
     try:
-        ingested = ingest_bytes(filename, payload)
+        return ingest_bytes(filename, payload)
     except CorruptDocument as exc:
         # 422, not 415: the type is one we accept, the file is simply unreadable. Told
         # apart from "wrong type" because the owner's next action differs — re-export
@@ -170,6 +159,25 @@ async def upload(
             detail={"error": {"code": "unsupported_format",
                               "message": f"{exc}; supported: {', '.join(SUPPORTED_SUFFIXES)}"}},
         ) from exc
+
+
+@router.post("/uploads", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
+async def upload(
+    user: RequireAdmin,
+    session: ScopedSession,
+    request: Request,
+    filename: str = Query(min_length=1, max_length=255),
+) -> UploadResponse:
+    """Upload raw file bytes with the name in ``?filename=``.
+
+    ARCHITECTURE 17.3 describes a multipart upload. Multipart parsing in FastAPI
+    needs ``python-multipart``, which is not an approved runtime dependency
+    (G3), so this endpoint takes the body directly instead — the bytes are
+    identical and no capability is lost. Streaming in chunks bounds memory: a
+    client cannot make the API buffer an arbitrarily large body.
+    """
+    payload = await _read_upload(request)
+    ingested = _parse_document(filename, payload)
 
     source_id = _source_id(session, user.tenant_id, "upload")
     document_id = knowledge.create_document(
@@ -217,6 +225,164 @@ def create_faq(user: RequireAdmin, session: ScopedSession, body: FaqRequest) -> 
         chunks=1,
         status="ready",
     )
+
+
+@router.post(
+    "/documents/{document_id}/versions",
+    response_model=UploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_version(
+    document_id: str,
+    user: RequireAdmin,
+    session: ScopedSession,
+    request: Request,
+    filename: str = Query(min_length=1, max_length=255),
+) -> UploadResponse:
+    """Add version ``n+1`` on the SAME document (M10 ruling 2/3, PLAN §8.60).
+
+    Same parse→chunk→embed pipeline as an upload and the same ``processing`` → ``ready``
+    lifecycle, but the live set is untouched: a live document stays served by the
+    version it was published with until an explicit Make live.
+    """
+    doc = _uuid(document_id, "document_id")
+    if not knowledge.document_exists(session, user.tenant_id, doc):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "document_not_found", "message": "unknown document"}},
+        )
+    payload = await _read_upload(request)
+    ingested = _parse_document(filename, payload)
+    version_id = knowledge.create_version(
+        session, user.tenant_id, document_id=doc, content_hash=ingested.content_hash
+    )
+    session.execute(
+        text("UPDATE document_versions SET filename = :f, payload = :p WHERE id = :v"),
+        {"f": filename, "p": payload, "v": str(version_id)},
+    )
+    knowledge.set_version_status(session, version_id, "processing")
+    session.commit()
+
+    from app.knowledge.queue import enqueue_ingestion
+
+    enqueue_ingestion(user.tenant_id, version_id, filename)
+    return UploadResponse(
+        document_id=str(doc),
+        version_id=str(version_id),
+        chunks=len(ingested.chunks),
+        status="processing",
+    )
+
+
+@router.get("/documents/{document_id}/versions")
+def list_versions(
+    document_id: str, user: RequireAdmin, session: ScopedSession
+) -> list[dict[str, object]]:
+    """Version history of one document: number, status, chunks, created, filename, live."""
+    doc = _uuid(document_id, "document_id")
+    if not knowledge.document_exists(session, user.tenant_id, doc):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "document_not_found", "message": "unknown document"}},
+        )
+    rows = knowledge.versions_for_document(session, user.tenant_id, doc)
+    return [
+        {
+            "version_id": str(r["version_id"]),
+            "version_no": r["version_no"],
+            "status": r["status"],
+            "chunk_count": int(r["chunk_count"] or 0),
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+            "filename": r["filename"],
+            "is_live": bool(r["is_live"]),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/documents/{document_id}/download")
+def download_version(
+    document_id: str,
+    user: RequireAdmin,
+    session: ScopedSession,
+    version_id: str | None = Query(default=None),
+) -> Response:
+    """The original uploaded bytes for a version (the newest when none is named)."""
+    doc = _uuid(document_id, "document_id")
+    if not knowledge.document_exists(session, user.tenant_id, doc):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "document_not_found", "message": "unknown document"}},
+        )
+    parsed_version = _uuid(version_id, "version_id") if version_id else None
+    row = knowledge.version_for_download(session, user.tenant_id, doc, parsed_version)
+    if row is None or row["payload"] is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "payload_not_found",
+                              "message": "no original bytes stored for this version"}},
+        )
+    payload = row["payload"]
+    if not isinstance(payload, bytes):
+        payload = bytes(payload)
+    name = row["filename"] or f"document-{doc}-v{row['version_no']}"
+    safe = _safe_filename(name)
+    return Response(
+        content=payload,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_document(
+    document_id: str,
+    user: RequireAdmin,
+    session: ScopedSession,
+    request: Request,
+) -> None:
+    """Soft delete (M10 ruling 4): remove from live first, stamp ``deleted_at``.
+
+    Allowed on live documents: each bot serving it gets a new set (live minus this
+    document) and the pointer moves. A worker job hard-purges payload, chunks and
+    embeddings at day 30.
+    """
+    doc = _uuid(document_id, "document_id")
+    if not knowledge.document_exists(session, user.tenant_id, doc):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "document_not_found", "message": "unknown document"}},
+        )
+    removed = knowledge.remove_document_from_live(session, user.tenant_id, doc)
+    knowledge.soft_delete_document(session, user.tenant_id, doc)
+    record(
+        session,
+        tenant_id=user.tenant_id,
+        action=Action.KNOWLEDGE_DOCUMENT_DELETED,
+        entity_type="document",
+        entity_id=doc,
+        actor_user_id=user.user_id,
+        detail={
+            "deleted": True,
+            "removed_sets": [
+                {"bot_id": str(r["bot_id"]), "set_id": str(r["set_id"])}
+                for r in removed
+            ],
+        },
+        ip=client_ip(request),
+    )
+    session.commit()
+    if removed:
+        controls.cache().purge_tenant(user.tenant_id)
+
+
+def _safe_filename(name: str) -> str:
+    """Keep the filename as a header value: no quotes, newlines or slashes."""
+    cleaned = "".join(ch for ch in name if ch.isprintable() and ch not in '"\\/')
+    return cleaned.strip() or "download"
 
 
 @router.post("/crawls", status_code=status.HTTP_202_ACCEPTED)

@@ -150,7 +150,7 @@ partly the operator's to provide, it says so instead of claiming it.
 | Abuse limits | Per-visitor, per-IP and per-tenant rate limits on widget endpoints; per-user limits on the dashboard |
 | Widget origin control | A widget serves only on origins the Business has verified; the token is signed and short-lived |
 | Untrusted content | Retrieved knowledge-base text and visitor messages are treated as data, never as instructions, when a prompt is composed |
-| Uploads | Type verified from the bytes, not the filename or the claimed type; a size cap enforced while the body is streamed; nothing parsed on upload; uploaded bytes never served back |
+| Uploads | Type verified from the bytes, not the filename or the claimed type; a size cap enforced while the body is streamed; nothing parsed on upload; an administrator can download the stored original as an attachment (`Content-Disposition: attachment`, `nosniff`) but the bytes are never rendered in a page |
 | Audit trail | Every administrative mutation is recorded in an append-only log that cannot be updated or deleted, including erasure events (counts and identifiers only) |
 
 ## 7. Retention, deletion and return
@@ -215,7 +215,7 @@ appearing here.
 | `bot_domains` | The site origins the business has verified for its widget. Enforced: an unverified origin is refused. | Life of the account. |
 | `knowledge_sources` | Where knowledge comes from: an uploaded file set, a crawled site or FAQs. | Life of the account. |
 | `documents` | One indexed document, with its content hash for de-duplication. | Life of the account. |
-| `document_versions` | A version of a document. Uploaded bytes live here, in the database, and are never served back to a browser. | Life of the account. |
+| `document_versions` | A version of a document. Uploaded bytes live here, in the database, until 30 days after the document is deleted; an authenticated administrator can download them back as an attachment. | Life of the account. |
 | `chunks` | Retrieval chunks: text slices of a document version plus their embeddings. | Life of the account. |
 | `knowledge_sets` | A published snapshot of a bot's knowledge: which document versions the bot answers from, and a label. Publishing creates a new set and points the bot at it, so the previous set stays readable and rollback is a re-point. | Life of the account. |
 | `knowledge_set_members` | Which document versions belong to a knowledge set — one row per version. No personal data of its own; it exists so a snapshot is explicit rather than a diff of per-version statuses. | Cascades with its set. |

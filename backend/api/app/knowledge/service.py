@@ -437,6 +437,37 @@ def _json(value: dict[str, object]) -> str:
 # --- FAQ entries (KNOW-06) --------------------------------------------------
 
 
+def existing_faq_document(session: Session, tenant_id: UUID, question: str) -> UUID | None:
+    """The FAQ document whose question text is exactly ``question`` (M10 ruling 7).
+
+    Matched on the chunk's ``section`` (the full question text) rather than the
+    document title, which is truncated to 200 characters: two long questions sharing
+    a 200-character prefix are different questions. Re-adding the same question
+    versions that document rather than cloning it; a changed question is a new
+    document. The most recent match wins when duplicates predate this rule, and a
+    soft-deleted document is not a match.
+    """
+    return session.execute(
+        text(
+            """
+            SELECT d.id
+              FROM documents d
+              JOIN knowledge_sources s ON s.id = d.source_id
+              JOIN document_versions v ON v.document_id = d.id
+              JOIN chunks c ON c.document_version_id = v.id
+             WHERE d.tenant_id = :tenant_id
+               AND d.deleted_at IS NULL
+               AND s.type = 'faq'
+               AND c.metadata->>'section' = :question
+             GROUP BY d.id, d.created_at
+             ORDER BY d.created_at DESC, d.id DESC
+             LIMIT 1
+            """
+        ),
+        {"tenant_id": str(tenant_id), "question": question.strip()},
+    ).scalar()
+
+
 def create_faq_version(
     session: Session,
     tenant_id: UUID,
@@ -451,6 +482,8 @@ def create_faq_version(
     ARCHITECTURE 10.2 wants one chunk per Q&A pair; representing the pair as its
     own document+version keeps that true without special-casing retrieval, and it
     means editing an FAQ creates a new version rather than mutating a published one.
+    An exact repeat of an existing FAQ question versions that document (M10 ruling 7);
+    a changed question creates a new one.
     """
     from app.ingestion.chunking import faq_chunks
     from app.ingestion.pipeline import IngestedDocument
@@ -464,9 +497,11 @@ def create_faq_version(
         chunks=faq_chunks([pair]),
     )
 
-    document_id = create_document(
-        session, tenant_id, source_id=source_id, title=question.strip()[:200]
-    )
+    document_id = existing_faq_document(session, tenant_id, question)
+    if document_id is None:
+        document_id = create_document(
+            session, tenant_id, source_id=source_id, title=question.strip()[:200]
+        )
     version_id = create_version(
         session, tenant_id, document_id=document_id, content_hash=ingested.content_hash
     )
@@ -529,12 +564,181 @@ def list_documents(session: Session, tenant_id: UUID) -> list[dict[str, object]]
                     LIMIT 1
               ) v ON true
              WHERE d.tenant_id = :tenant_id
+               AND d.deleted_at IS NULL
              ORDER BY d.created_at DESC
             """
         ),
         {"tenant_id": str(tenant_id)},
     ).mappings()
     return [dict(r) for r in rows]
+
+
+# --- document lifecycle (KNOW-11 / M10) ------------------------------------
+
+# The soft-delete window from the operator's ruling (PLAN §8.60): a deleted document's
+# payload, chunks and embeddings are hard-purged 30 days after deletion.
+SOFT_DELETE_PURGE_DAYS = 30
+
+
+def document_exists(session: Session, tenant_id: UUID, document_id: UUID) -> bool:
+    """Whether the document exists in this tenant and has not been soft-deleted."""
+    return session.execute(
+        text(
+            "SELECT 1 FROM documents"
+            " WHERE id = :id AND tenant_id = :tenant_id AND deleted_at IS NULL"
+        ),
+        {"id": str(document_id), "tenant_id": str(tenant_id)},
+    ).scalar() is not None
+
+
+def document_version_ids(
+    session: Session, tenant_id: UUID, document_id: UUID
+) -> list[UUID]:
+    return [
+        row[0]
+        for row in session.execute(
+            text(
+                "SELECT id FROM document_versions"
+                " WHERE document_id = :document_id AND tenant_id = :tenant_id"
+            ),
+            {"document_id": str(document_id), "tenant_id": str(tenant_id)},
+        )
+    ]
+
+
+def versions_for_document(
+    session: Session, tenant_id: UUID, document_id: UUID
+) -> list[dict[str, object]]:
+    """Every version of one document, newest first, with live-set membership."""
+    rows = session.execute(
+        text(
+            """
+            SELECT v.id AS version_id, v.version_no, v.status, v.created_at,
+                   v.filename,
+                   (SELECT count(*) FROM chunks c WHERE c.document_version_id = v.id)
+                       AS chunk_count,
+                   EXISTS (
+                       SELECT 1
+                         FROM bots b
+                         JOIN knowledge_set_members m
+                           ON m.set_id = b.active_knowledge_set_id
+                        WHERE b.tenant_id = :tenant_id
+                          AND m.tenant_id = :tenant_id
+                          AND m.document_version_id = v.id
+                   ) AS is_live
+              FROM document_versions v
+             WHERE v.tenant_id = :tenant_id
+               AND v.document_id = :document_id
+             ORDER BY v.version_no DESC
+            """
+        ),
+        {"tenant_id": str(tenant_id), "document_id": str(document_id)},
+    ).mappings()
+    return [dict(r) for r in rows]
+
+
+def version_for_download(
+    session: Session,
+    tenant_id: UUID,
+    document_id: UUID,
+    version_id: UUID | None,
+) -> dict[str, object] | None:
+    """The version's payload and filename (the latest version when none is named)."""
+    if version_id is None:
+        sql = (
+            "SELECT v.id AS version_id, v.payload, v.filename, v.version_no"
+            "  FROM document_versions v"
+            " WHERE v.tenant_id = :tenant_id AND v.document_id = :document_id"
+            " ORDER BY v.version_no DESC LIMIT 1"
+        )
+        params = {"tenant_id": str(tenant_id), "document_id": str(document_id)}
+    else:
+        sql = (
+            "SELECT v.id AS version_id, v.payload, v.filename, v.version_no"
+            "  FROM document_versions v"
+            " WHERE v.tenant_id = :tenant_id AND v.document_id = :document_id"
+            "   AND v.id = :version_id"
+        )
+        params = {
+            "tenant_id": str(tenant_id),
+            "document_id": str(document_id),
+            "version_id": str(version_id),
+        }
+    row = session.execute(text(sql), params).mappings().first()
+    return dict(row) if row else None
+
+
+def bots_serving_document(
+    session: Session, tenant_id: UUID, document_id: UUID
+) -> list[UUID]:
+    """Bots whose live set currently contains a version of this document."""
+    return [
+        row[0]
+        for row in session.execute(
+            text(
+                """
+                SELECT DISTINCT b.id
+                  FROM bots b
+                  JOIN knowledge_set_members m
+                    ON m.set_id = b.active_knowledge_set_id
+                  JOIN document_versions v ON v.id = m.document_version_id
+                 WHERE b.tenant_id = :tenant_id
+                   AND m.tenant_id = :tenant_id
+                   AND v.tenant_id = :tenant_id
+                   AND v.document_id = :document_id
+                """
+            ),
+            {"tenant_id": str(tenant_id), "document_id": str(document_id)},
+        )
+    ]
+
+
+def soft_delete_document(session: Session, tenant_id: UUID, document_id: UUID) -> bool:
+    """Stamp ``deleted_at``; false when the document is unknown or already deleted."""
+    row = session.execute(
+        text(
+            "UPDATE documents SET deleted_at = now()"
+            " WHERE id = :id AND tenant_id = :tenant_id AND deleted_at IS NULL"
+            " RETURNING id"
+        ),
+        {"id": str(document_id), "tenant_id": str(tenant_id)},
+    ).first()
+    return row is not None
+
+
+def remove_document_from_live(
+    session: Session, tenant_id: UUID, document_id: UUID
+) -> list[dict[str, object]]:
+    """For each bot serving this document, create a new set = live minus this document.
+
+    Every live-set mutation creates a NEW knowledge set and moves the pointer in one
+    UPDATE (PLAN §8.60 invariants); existing sets are never edited. The result may be
+    empty, which the ruling allows (ruling 8: an empty live set is allowed).
+    """
+    doc_versions = set(document_version_ids(session, tenant_id, document_id))
+    results: list[dict[str, object]] = []
+    for bot_id in bots_serving_document(session, tenant_id, document_id):
+        previous = active_set(session, tenant_id, bot_id)
+        live = set_members(session, tenant_id, previous) if previous else []
+        kept = [v for v in live if v not in doc_versions]
+        set_id = create_set(
+            session,
+            tenant_id,
+            bot_id=bot_id,
+            version_ids=kept,
+            label="Document removed",
+            previous_set_id=previous,
+        )
+        point_at(session, tenant_id, bot_id=bot_id, set_id=set_id)
+        results.append(
+            {
+                "bot_id": bot_id,
+                "set_id": set_id,
+                "version_ids": kept,
+                "previous_set_id": previous,
+            }
+        )
+    return results
 
 
 def upsert_document(

@@ -191,8 +191,9 @@ TABLES: tuple[TableFact, ...] = (
     ),
     TableFact(
         "document_versions",
-        "A version of a document. Uploaded bytes live here, in the database, and are "
-        "never served back to a browser.",
+        "A version of a document. Uploaded bytes live here, in the database, until "
+        "30 days after the document is deleted; an authenticated administrator can "
+        "download them back as an attachment.",
         "Life of the account.",
     ),
     TableFact(

@@ -364,7 +364,7 @@ partly the operator's to provide, it says so instead of claiming it.
 | Abuse limits | Per-visitor, per-IP and per-tenant rate limits on widget endpoints; per-user limits on the dashboard |
 | Widget origin control | A widget serves only on origins the Business has verified; the token is signed and short-lived |
 | Untrusted content | Retrieved knowledge-base text and visitor messages are treated as data, never as instructions, when a prompt is composed |
-| Uploads | Type verified from the bytes, not the filename or the claimed type; a size cap enforced while the body is streamed; nothing parsed on upload; uploaded bytes never served back |
+| Uploads | Type verified from the bytes, not the filename or the claimed type; a size cap enforced while the body is streamed; nothing parsed on upload; an administrator can download the stored original as an attachment (`Content-Disposition: attachment`, `nosniff`) but the bytes are never rendered in a page |
 | Audit trail | Every administrative mutation is recorded in an append-only log that cannot be updated or deleted, including erasure events (counts and identifiers only) |
 
 ## 7. Retention, deletion and return

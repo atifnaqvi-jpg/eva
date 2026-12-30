@@ -6,6 +6,7 @@ from arq.connections import RedisSettings
 from app.observability import logs as obs_logs
 from worker.alert_job import check_alerts
 from worker.crawl_job import crawl_source
+from worker.document_purge_job import purge_deleted_documents
 from worker.ingest_job import ingest_document
 from worker.purge_job import close_idle_conversations, purge_expired
 
@@ -23,7 +24,7 @@ async def ping(ctx: dict) -> str:
 class WorkerSettings:
     functions = [
         ping, ingest_document, crawl_source, purge_expired, close_idle_conversations,
-        check_alerts,
+        check_alerts, purge_deleted_documents,
     ]
     redis_settings = RedisSettings.from_dsn(
         os.environ.get("REDIS_URL", "redis://redis:6379/0")
@@ -42,6 +43,9 @@ class WorkerSettings:
     # would be a new supply-chain surface for one query a minute.
     cron_jobs = [
         cron(purge_expired, hour=3, minute=15, unique=True),
+        # M10 / KNOW-11. Same daily cadence as the retention purge: the window is 30
+        # days, so a tighter schedule would add nothing.
+        cron(purge_deleted_documents, hour=3, minute=45, unique=True),
         # Every five minutes: the idle timeout is 30 minutes, so a tighter schedule
         # would add no correctness and a daily one would leave an abandoned
         # conversation `active` for up to a day.

@@ -93,4 +93,9 @@ class Action:
     KNOWLEDGE_PUBLISHED = "knowledge.published"
     KNOWLEDGE_ROLLED_BACK = "knowledge.rolled_back"
     KNOWLEDGE_PREVIEWED = "knowledge.previewed"
+    # M10 / KNOW-11. A soft delete removes a document from live and from the library;
+    # the receipt names the document id and nothing else (no text, no filename).
+    KNOWLEDGE_DOCUMENT_DELETED = "knowledge.document_deleted"
+    # The 30-day hard purge of a soft-deleted document (KNOW-11): counts only.
+    KNOWLEDGE_DOCUMENT_PURGED = "knowledge.document_purged"
     CONVERSATION_STARTED = "conversation.started"
