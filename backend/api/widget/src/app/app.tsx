@@ -402,7 +402,7 @@ export function App(): preact.VNode {
             text:
               data.code === "conversation_expired" ||
               data.code === "conversation_not_found"
-                ? "This chat session has expired. Please send your message again."
+                ? "This chat session has expired. Please refresh your browser or open this website in a new tab and then message again."
                 : "Sorry, something went wrong. Please try again.",
           });
         } else if (data.event === "done") {
