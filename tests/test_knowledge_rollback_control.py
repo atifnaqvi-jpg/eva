@@ -81,7 +81,7 @@ def test_the_control_is_gated_on_the_field_the_api_reports(page_source: str) -> 
     )
     # And the button itself is disabled in that state, so the refusal is not the only
     # signal the owner gets.
-    start = page_source.index("Restore previous version")
+    start = page_source.index("Restore previous set")
     assert "disabled={" in page_source[start - 600 : start + 100]
 
 
@@ -116,11 +116,13 @@ def test_the_notice_states_that_the_whole_set_came_back(page_source: str) -> Non
 
 
 def test_the_card_says_a_restore_does_not_unpublish(page_source: str) -> None:
-    """The copy that prevents the misunderstanding, and it must be the card's own text."""
-    start = page_source.index("Restore previous version")
+    """The hint must state what a restore really does (PLAN §8.60): it goes back to the
+    earlier whole set, and documents published after it leave the live set. The old
+    "Nothing is un-published" sentence was measured false before M10 and was removed."""
+    start = page_source.index("Restore previous set")
     # The hint sits in the same row as the button.
     row = page_source[start : start + 1200]
-    assert "Nothing is un-published" in row
+    assert "leave the live set" in row
     assert "previous_knowledge_version_ids.length" in row, (
         "the hint must name how many documents a restore would serve, from the API"
     )

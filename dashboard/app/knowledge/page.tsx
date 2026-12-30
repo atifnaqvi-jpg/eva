@@ -3,17 +3,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  activateVersion,
   ApiFailure,
   createCrawl,
   createFaq,
+  deleteDocument,
+  downloadUrl,
   listBots,
   listDocuments,
+  listKnowledgeSets,
+  listVersions,
   previewAnswer,
   publishVersion,
+  removeFromLive,
   rollbackKnowledge,
   uploadDocument,
+  uploadVersion,
   type BotConfig,
   type KnowledgeDocument,
+  type KnowledgeSetSummary,
+  type KnowledgeVersion,
   type PreviewResult,
 } from "@/lib/api";
 
@@ -43,6 +52,18 @@ export default function KnowledgePage() {
   const [draft, setDraft] = useState<PreviewResult | null>(null);
   const [live, setLive] = useState<PreviewResult | null>(null);
   const [testing, setTesting] = useState(false);
+
+  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [panel, setPanel] = useState<
+    | { kind: "versions"; doc: KnowledgeDocument; versions: KnowledgeVersion[] }
+    | { kind: "upload-version"; doc: KnowledgeDocument }
+    | { kind: "remove"; doc: KnowledgeDocument }
+    | { kind: "delete"; doc: KnowledgeDocument }
+    | { kind: "history"; sets: KnowledgeSetSummary[] }
+    | null
+  >(null);
+  const [panelBusy, setPanelBusy] = useState(false);
+  const [versionFile, setVersionFile] = useState<File | null>(null);
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setError(null);
@@ -135,8 +156,8 @@ export default function KnowledgePage() {
       // unable to tell whether the other documents survived — the doubt HALT-10 raised.
       setNotice(
         restored > 1
-          ? `Restored the previous version. The bot now answers from ${restored} documents again.`
-          : "Restored the previous version. The bot is answering from that one document again.",
+          ? `Restored the previous set. The bot now answers from ${restored} documents again.`
+          : "Restored the previous set. The bot is answering from that one document again.",
       );
       await load();
     } catch (failure) {
@@ -150,6 +171,143 @@ export default function KnowledgePage() {
       }
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function openVersions(doc: KnowledgeDocument) {
+    setMenuFor(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const versions = await listVersions(doc.id);
+      setPanel({ kind: "versions", doc, versions });
+    } catch (failure) {
+      setError(
+        failure instanceof ApiFailure
+          ? `${failure.code}: ${failure.message}`
+          : "Could not load the version history.",
+      );
+    }
+  }
+
+  async function openHistory() {
+    setMenuFor(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const sets = await listKnowledgeSets();
+      setPanel({ kind: "history", sets });
+    } catch (failure) {
+      setError(
+        failure instanceof ApiFailure
+          ? `${failure.code}: ${failure.message}`
+          : "Could not load the publish history.",
+      );
+    }
+  }
+
+  async function restoreVersion(doc: KnowledgeDocument, version: KnowledgeVersion) {
+    setPanelBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await activateVersion(doc.id, version.version_id);
+      const served = result.active_knowledge_version_ids.length;
+      setNotice(
+        `Restored version ${version.version_no} of “${doc.title}”. The bot now answers from ${served} document${
+          served === 1 ? "" : "s"
+        }.`,
+      );
+      setPanel(null);
+      await load();
+    } catch (failure) {
+      setError(
+        failure instanceof ApiFailure
+          ? `${failure.code}: ${failure.message}`
+          : "Could not restore that version.",
+      );
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
+  async function confirmRemoveFromLive(doc: KnowledgeDocument) {
+    setPanelBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await removeFromLive(doc.id);
+      const served = result.active_knowledge_version_ids.length;
+      setNotice(
+        served === 0
+          ? `Removed “${doc.title}” from live. The bot will answer only with its greeting.`
+          : `Removed “${doc.title}” from live. The bot now answers from ${served} document${
+              served === 1 ? "" : "s"
+            }.`,
+      );
+      setPanel(null);
+      await load();
+    } catch (failure) {
+      setError(
+        failure instanceof ApiFailure
+          ? `${failure.code}: ${failure.message}`
+          : "Could not remove that document from live.",
+      );
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
+  async function confirmDelete(doc: KnowledgeDocument) {
+    setPanelBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await deleteDocument(doc.id);
+      setNotice(
+        `Deleted “${doc.title}”. It is removed from live and its content is purged after 30 days.`,
+      );
+      setPanel(null);
+      await load();
+    } catch (failure) {
+      setError(
+        failure instanceof ApiFailure
+          ? `${failure.code}: ${failure.message}`
+          : "Could not delete that document.",
+      );
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
+  async function submitNewVersion(event: React.FormEvent) {
+    event.preventDefault();
+    if (panel?.kind !== "upload-version") return;
+    if (!versionFile) {
+      setError("Choose a file first.");
+      return;
+    }
+    setPanelBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await uploadVersion(panel.doc.id, versionFile.name, versionFile);
+      setNotice(
+        `Uploaded a new version of “${panel.doc.title}” — ${result.chunks} chunk${
+          result.chunks === 1 ? "" : "s"
+        }, now processing. The live set is unchanged until you Make live.`,
+      );
+      setPanel(null);
+      setVersionFile(null);
+      await load();
+    } catch (failure) {
+      setError(
+        failure instanceof ApiFailure
+          ? `${failure.code}: ${failure.message}`
+          : "Could not upload that version.",
+      );
+    } finally {
+      setPanelBusy(false);
     }
   }
 
@@ -368,35 +526,224 @@ export default function KnowledgePage() {
       </section>
 
       <section style={styles.card}>
-        <h2 style={styles.h2}>Documents</h2>
-        <p style={styles.hint}>
-          Status is the version being processed, not whether the bot can use it — that is
-          decided by publishing. <strong>The bot answers from every document you have
-          published</strong>, so publishing adds a document to what visitors are answered
-          from rather than replacing it. Publishing a newer version of a document you
-          already serve replaces just that document.
-        </p>
-
-        {/* ADMN-17 / HALT-10: restore the whole set the bot served before the current
-            one. Offered only when the API reports a recorded earlier set — a button
-            that always shows and sometimes 409s is a control the owner cannot trust. */}
-        <div style={styles.restoreRow}>
+        <div style={styles.headerRow}>
+          <h2 style={styles.h2}>Documents</h2>
           <button
             type="button"
-            disabled={busy || !bot || !bot.previous_knowledge_set_id}
-            onClick={() => void restorePrevious()}
+            onClick={() => void openHistory()}
             style={styles.smallButton}
           >
-            Restore previous version
+            History
           </button>
-          <span style={styles.hint}>
-            {bot?.previous_knowledge_set_id
-              ? `Goes back to the set served before the current one — ${bot.previous_knowledge_version_ids.length} document${
-                  bot.previous_knowledge_version_ids.length === 1 ? "" : "s"
-                }, all of it. Nothing is un-published.`
-              : "Nothing to restore yet. This appears once you publish a second time."}
-          </span>
         </div>
+        <p style={styles.hint}>
+          Status is the version being processed, not whether the bot can use it — that is
+          decided by making it live. <strong>The bot answers from every document you have
+          made live</strong>, so publishing adds a document to what visitors are answered
+          from rather than replacing it. Use a document&apos;s actions menu for its
+          versions, download, removal or deletion.
+        </p>
+
+        {panel?.kind === "history" ? (
+          <div style={styles.panel}>
+            <h3 style={styles.h3}>Publish history</h3>
+            {/* ADMN-17 / HALT-10: restore the whole set the bot served before the current
+                one. Offered only when the API reports a recorded earlier set — a button
+                that always shows and sometimes 409s is a control the owner cannot trust. */}
+            <div style={styles.restoreRow}>
+              <button
+                type="button"
+                disabled={busy || panelBusy || !bot || !bot.previous_knowledge_set_id}
+                onClick={() => void restorePrevious()}
+                style={styles.smallButton}
+              >
+                Restore previous set
+              </button>
+              <span style={styles.hint}>
+                {bot?.previous_knowledge_set_id
+                  ? `Goes back to the set served before the current one — ${bot.previous_knowledge_version_ids.length} document${
+                      bot.previous_knowledge_version_ids.length === 1 ? "" : "s"
+                    }, all of it. Documents published after it leave the live set.`
+                  : "Nothing to restore yet. This appears once you publish a second time."}
+              </span>
+            </div>
+            {panel.sets.length === 0 ? (
+              <p style={styles.sub}>No published sets yet.</p>
+            ) : (
+              <ul style={styles.list}>
+                {panel.sets.map((set) => (
+                  <li key={set.id} style={styles.listItem}>
+                    <strong>{set.label ?? "Published"}</strong>
+                    {set.is_active ? <span style={styles.live}> · live</span> : null}
+                    <span style={styles.hint}>
+                      {" — "}
+                      {set.member_count} document{set.member_count === 1 ? "" : "s"}
+                      {set.created_at ? ` · ${set.created_at.slice(0, 19).replace("T", " ")}` : ""}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <button
+              type="button"
+              onClick={() => setPanel(null)}
+              style={styles.smallButton}
+            >
+              Close
+            </button>
+          </div>
+        ) : null}
+
+        {panel?.kind === "versions" ? (
+          <div style={styles.panel}>
+            <h3 style={styles.h3}>Versions of “{panel.doc.title}”</h3>
+            <table style={styles.table}>
+              <thead>
+                <tr>
+                  <th style={styles.th}>Version</th>
+                  <th style={styles.th}>Filename</th>
+                  <th style={styles.th}>Status</th>
+                  <th style={styles.th}>Chunks</th>
+                  <th style={styles.th}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {panel.versions.map((version) => (
+                  <tr key={version.version_id}>
+                    <td style={styles.td}>{version.version_no}</td>
+                    <td style={styles.td}>{version.filename ?? "—"}</td>
+                    <td style={styles.td}>
+                      <StatusLabel status={version.status} error={null} />
+                      {version.is_live ? <span style={styles.live}> · live</span> : null}
+                    </td>
+                    <td style={styles.td}>{version.chunk_count}</td>
+                    <td style={styles.td}>
+                      <a
+                        href={downloadUrl(panel.doc.id, version.version_id)}
+                        style={styles.link}
+                      >
+                        Download
+                      </a>
+                      {version.status === "ready" || version.status === "published" ? (
+                        <button
+                          type="button"
+                          disabled={panelBusy || version.is_live}
+                          onClick={() => void restoreVersion(panel.doc, version)}
+                          style={styles.smallButton}
+                          title={
+                            version.is_live
+                              ? "This version is already live."
+                              : "Pin this version in the live set."
+                          }
+                        >
+                          Restore
+                        </button>
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p style={styles.hint}>
+              Restoring pins the chosen version in the live set. It only works for a
+              document that is already live — use Make live first for a document that is
+              not.
+            </p>
+            <button
+              type="button"
+              onClick={() => setPanel(null)}
+              style={styles.smallButton}
+            >
+              Close
+            </button>
+          </div>
+        ) : null}
+
+        {panel?.kind === "upload-version" ? (
+          <form onSubmit={submitNewVersion} style={styles.panel}>
+            <h3 style={styles.h3}>Upload a new version of “{panel.doc.title}”</h3>
+            <label style={styles.label}>
+              File (PDF, DOCX, TXT, Markdown or HTML)
+              <input
+                type="file"
+                accept=".pdf,.docx,.txt,.md,.markdown,.html,.htm"
+                onChange={(event) => setVersionFile(event.target.files?.[0] ?? null)}
+                style={styles.input}
+              />
+            </label>
+            <p style={styles.hint}>
+              The new version is processed in the background and the live set stays
+              unchanged until you make it live.
+            </p>
+            <div style={styles.buttonRow}>
+              <button type="submit" disabled={panelBusy} style={styles.button}>
+                {panelBusy ? "Uploading…" : "Upload new version"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanel(null)}
+                style={styles.smallButton}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : null}
+
+        {panel?.kind === "remove" ? (
+          <div style={styles.panel} role="dialog" aria-label="Confirm remove from live">
+            <h3 style={styles.h3}>Remove “{panel.doc.title}” from live?</h3>
+            <p style={styles.confirmText}>
+              {(bot?.active_knowledge_version_ids ?? []).length <= 1
+                ? "This is the only document live. The bot will answer only with its greeting."
+                : "Visitors will stop being answered from this document. It stays in your library and can be made live again."}
+            </p>
+            <div style={styles.buttonRow}>
+              <button
+                type="button"
+                disabled={panelBusy}
+                onClick={() => void confirmRemoveFromLive(panel.doc)}
+                style={styles.button}
+              >
+                {panelBusy ? "Working…" : "Remove from live"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanel(null)}
+                style={styles.smallButton}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {panel?.kind === "delete" ? (
+          <div style={styles.panel} role="dialog" aria-label="Confirm delete document">
+            <h3 style={styles.h3}>Delete “{panel.doc.title}”?</h3>
+            <p style={styles.confirmText}>
+              It is removed from live first if it is live, and its content, chunks and
+              embeddings are purged after 30 days. This cannot be undone.
+            </p>
+            <div style={styles.buttonRow}>
+              <button
+                type="button"
+                disabled={panelBusy}
+                onClick={() => void confirmDelete(panel.doc)}
+                style={styles.button}
+              >
+                {panelBusy ? "Working…" : "Delete document"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanel(null)}
+                style={styles.smallButton}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {documents === null ? (
           <p style={styles.sub}>Loading…</p>
@@ -413,46 +760,132 @@ export default function KnowledgePage() {
                 <th style={styles.th}>Version</th>
                 <th style={styles.th}>Status</th>
                 <th style={styles.th}>Chunks</th>
+                <th style={styles.th}>Actions</th>
                 <th style={styles.th}>Served</th>
               </tr>
             </thead>
             <tbody>
-              {documents.map((doc) => (
-                <tr key={doc.id}>
-                  <td style={styles.td}>
-                    {doc.title}
-                    {doc.uri && doc.uri !== doc.title ? (
-                      // The title comes from the document's own heading, so the filename
-                      // an owner recognises is shown alongside rather than instead.
-                      <span style={styles.hint}> · {doc.uri}</span>
-                    ) : null}
-                  </td>
-                  <td style={styles.td}>{doc.version_no ?? "—"}</td>
-                  <td style={styles.td}>
-                    <StatusLabel status={doc.status} error={doc.error} />
-                  </td>
-                  <td style={styles.td}>{doc.chunk_count}</td>
-                  <td style={styles.td}>
-                    {doc.version_id &&
-                    (bot?.active_knowledge_version_ids ?? []).includes(doc.version_id) ? (
-                      <span style={styles.live}>live</span>
-                    ) : doc.status === "ready" && doc.version_id ? (
-                      <button
-                        type="button"
-                        disabled={busy || !bot}
-                        onClick={() => void publish(doc)}
-                        style={styles.smallButton}
-                      >
-                        Make live
-                      </button>
-                    ) : (
-                      // Not ready yet, so there is nothing to publish -- offering the
-                      // button would only produce a 409 the owner cannot act on.
-                      <span style={styles.hint}>—</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {documents.map((doc) => {
+                const liveVersions = bot?.active_knowledge_version_ids ?? [];
+                const isLive = Boolean(doc.version_id && liveVersions.includes(doc.version_id));
+                const menuOpen = menuFor === doc.id;
+                return (
+                  <tr key={doc.id}>
+                    <td style={styles.td}>
+                      {doc.title}
+                      {doc.uri && doc.uri !== doc.title ? (
+                        // The title comes from the document's own heading, so the filename
+                        // an owner recognises is shown alongside rather than instead.
+                        <span style={styles.hint}> · {doc.uri}</span>
+                      ) : null}
+                    </td>
+                    <td style={styles.td}>{doc.version_no ?? "—"}</td>
+                    <td style={styles.td}>
+                      <StatusLabel status={doc.status} error={doc.error} />
+                    </td>
+                    <td style={styles.td}>{doc.chunk_count}</td>
+                    <td style={styles.td}>
+                      <div style={styles.menuWrap}>
+                        <button
+                          type="button"
+                          aria-label={`Actions for ${doc.title}`}
+                          aria-expanded={menuOpen}
+                          onClick={() => setMenuFor(menuOpen ? null : doc.id)}
+                          style={styles.smallButton}
+                        >
+                          Actions ▾
+                        </button>
+                        {menuOpen ? (
+                          <div style={styles.menu} role="menu">
+                            <a
+                              role="menuitem"
+                              href={downloadUrl(doc.id, doc.version_id)}
+                              style={styles.menuItem}
+                            >
+                              Download
+                            </a>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => void openVersions(doc)}
+                              style={styles.menuItem}
+                            >
+                              Version history
+                            </button>
+                            {isLive ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setMenuFor(null);
+                                  setPanel({ kind: "remove", doc });
+                                }}
+                                style={styles.menuItem}
+                              >
+                                Remove from live
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={busy || !bot || doc.status !== "ready" || !doc.version_id}
+                                onClick={() => {
+                                  setMenuFor(null);
+                                  void publish(doc);
+                                }}
+                                style={styles.menuItem}
+                              >
+                                Make live
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setMenuFor(null);
+                                setVersionFile(null);
+                                setPanel({ kind: "upload-version", doc });
+                              }}
+                              style={styles.menuItem}
+                            >
+                              Upload new version
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setMenuFor(null);
+                                setPanel({ kind: "delete", doc });
+                              }}
+                              style={styles.menuItem}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td style={styles.td}>
+                      {isLive ? (
+                        <span style={styles.live}>live</span>
+                      ) : doc.status === "ready" && doc.version_id ? (
+                        <button
+                          type="button"
+                          disabled={busy || !bot}
+                          onClick={() => void publish(doc)}
+                          style={styles.smallButton}
+                        >
+                          Make live
+                        </button>
+                      ) : (
+                        // Not ready yet, so there is nothing to publish -- offering the
+                        // button would only produce a 409 the owner cannot act on.
+                        <span style={styles.hint}>—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -615,4 +1048,51 @@ const styles: Record<string, React.CSSProperties> = {
   },
   pending: { color: "#92400e" },
   failed: { color: "#b91c1c" },
+  headerRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "0.75rem",
+    margin: "0 0 0.35rem",
+  },
+  panel: {
+    border: "1px solid #e5e7eb",
+    borderRadius: 6,
+    padding: "0.75rem 0.9rem",
+    margin: "0 0 0.9rem",
+    background: "#fafafa",
+  },
+  list: { margin: "0 0 0.6rem", paddingLeft: "1.1rem", fontSize: "0.82rem" },
+  listItem: { marginBottom: "0.25rem" },
+  link: { color: "#1f6feb", fontSize: "0.8rem", marginRight: "0.4rem" },
+  menuWrap: { position: "relative", display: "inline-block" },
+  menu: {
+    position: "absolute",
+    right: 0,
+    top: "100%",
+    zIndex: 10,
+    minWidth: 180,
+    display: "flex",
+    flexDirection: "column",
+    background: "#ffffff",
+    border: "1px solid #d1d5db",
+    borderRadius: 6,
+    boxShadow: "0 4px 12px rgba(0,0,0,0.08)",
+    padding: "0.25rem 0",
+  },
+  menuItem: {
+    display: "block",
+    width: "100%",
+    textAlign: "left",
+    padding: "0.35rem 0.6rem",
+    background: "transparent",
+    border: "none",
+    cursor: "pointer",
+    fontSize: "0.8rem",
+    color: "#111827",
+    textDecoration: "none",
+    fontFamily: "inherit",
+  },
+  buttonRow: { display: "flex", alignItems: "center", gap: "0.5rem" },
+  confirmText: { fontSize: "0.85rem", color: "#374151", margin: "0 0 0.6rem" },
 };

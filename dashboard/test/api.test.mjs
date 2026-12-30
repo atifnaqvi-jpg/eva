@@ -22,6 +22,13 @@ const {
   getConversation,
   analyticsKnowledgeGaps,
   rollbackKnowledge,
+  removeFromLive,
+  uploadVersion,
+  activateVersion,
+  deleteDocument,
+  listKnowledgeSets,
+  downloadUrl,
+  listVersions,
 } =
   await import("../lib/api.ts");
 
@@ -218,4 +225,45 @@ test("a refused rollback surfaces the API's own code and message", async () => {
       return true;
     },
   );
+});
+
+test("ADMN-21 document lifecycle calls hit their own routes with the document id in the path", async () => {
+  const calls = stub(json({ active_knowledge_set_id: "s1", active_knowledge_version_ids: [] }));
+  await removeFromLive("doc 1");
+  assert.equal(calls[0].url, "/api/v1/knowledge/documents/doc%201/remove");
+  assert.equal(calls[0].init.method, "POST");
+
+  const versionCalls = stub(json({ document_id: "d", version_id: "v", chunks: 1, status: "processing" }));
+  await uploadVersion("d1", "my file.md", new Blob(["x"]));
+  assert.equal(
+    versionCalls[0].url,
+    "/api/v1/knowledge/documents/d1/versions?filename=my%20file.md",
+  );
+  assert.equal(versionCalls[0].init.method, "POST");
+
+  const activateCalls = stub(json({ active_knowledge_set_id: "s2", active_knowledge_version_ids: ["v2"] }));
+  await activateVersion("d1", "v2");
+  assert.equal(activateCalls[0].url, "/api/v1/knowledge/documents/d1/versions/v2/activate");
+  assert.equal(activateCalls[0].init.method, "POST");
+
+  const deleteCalls = stub(new Response(null, { status: 204 }));
+  await deleteDocument("d1");
+  assert.equal(deleteCalls[0].url, "/api/v1/knowledge/documents/d1");
+  assert.equal(deleteCalls[0].init.method, "DELETE");
+
+  const setCalls = stub(json([]));
+  await listKnowledgeSets();
+  assert.equal(setCalls[0].url, "/api/v1/knowledge/sets");
+});
+
+test("downloadUrl names the version only when one is given", async () => {
+  const { downloadUrl, listVersions } = await import("../lib/api.ts");
+  assert.equal(downloadUrl("d1"), "/api/v1/knowledge/documents/d1/download");
+  assert.equal(
+    downloadUrl("d1", "v2"),
+    "/api/v1/knowledge/documents/d1/download?version_id=v2",
+  );
+  const calls = stub(json([]));
+  await listVersions("d1");
+  assert.equal(calls[0].url, "/api/v1/knowledge/documents/d1/versions");
 });

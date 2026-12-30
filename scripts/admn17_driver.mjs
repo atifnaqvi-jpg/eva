@@ -62,10 +62,19 @@ async function servedState(page) {
 }
 
 function restoreControl(page) {
-  return page.locator("button", { hasText: "Restore previous version" }).first();
+  return page.locator("button", { hasText: "Restore previous set" }).first();
 }
 
 async function controlState(page) {
+  // The whole-set restore lives in the History panel (PLAN §8.60 ruling 6). Open it
+  // if it is not already showing, so the control's state is what an owner sees.
+  if ((await restoreControl(page).count()) === 0) {
+    const history = page.locator("button", { hasText: /^History$/ }).first();
+    if ((await history.count()) > 0) {
+      await history.click();
+      await page.waitForTimeout(600);
+    }
+  }
   const button = restoreControl(page);
   const exists = (await button.count()) > 0;
   if (!exists) return { rendered: false };
@@ -157,7 +166,7 @@ async function main() {
       // *before* the reload below — a reload remounts the screen and clears it, which is
       // why this used to report an empty string for every restore.
       const notice = await page
-        .locator("p", { hasText: /Restored the previous version/i })
+        .locator("p", { hasText: /Restored the previous set/i })
         .first()
         .innerText({ timeout: 15000 })
         .catch(() => "");

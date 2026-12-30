@@ -331,6 +331,82 @@ export function uploadDocument(
   );
 }
 
+export type KnowledgeVersion = {
+  version_id: string;
+  version_no: number;
+  status: string;
+  chunk_count: number;
+  created_at: string | null;
+  filename: string | null;
+  is_live: boolean;
+};
+
+export function listVersions(documentId: string): Promise<KnowledgeVersion[]> {
+  return request<KnowledgeVersion[]>(
+    `/api/v1/knowledge/documents/${encodeURIComponent(documentId)}/versions`,
+  );
+}
+
+export function uploadVersion(
+  documentId: string,
+  filename: string,
+  file: Blob,
+): Promise<KnowledgeUpload> {
+  return request<KnowledgeUpload>(
+    `/api/v1/knowledge/documents/${encodeURIComponent(documentId)}/versions?filename=${encodeURIComponent(filename)}`,
+    { method: "POST", body: file },
+  );
+}
+
+export type LiveSetResult = {
+  active_knowledge_set_id: string;
+  active_knowledge_version_ids: string[];
+};
+
+export function activateVersion(
+  documentId: string,
+  versionId: string,
+): Promise<LiveSetResult> {
+  return request<LiveSetResult>(
+    `/api/v1/knowledge/documents/${encodeURIComponent(documentId)}/versions/${encodeURIComponent(versionId)}/activate`,
+    { method: "POST" },
+  );
+}
+
+export function removeFromLive(documentId: string): Promise<LiveSetResult> {
+  return request<LiveSetResult>(
+    `/api/v1/knowledge/documents/${encodeURIComponent(documentId)}/remove`,
+    { method: "POST" },
+  );
+}
+
+export function deleteDocument(documentId: string): Promise<void> {
+  return request<void>(
+    `/api/v1/knowledge/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function downloadUrl(documentId: string, versionId?: string | null): string {
+  const query = versionId ? `?version_id=${encodeURIComponent(versionId)}` : "";
+  return `/api/v1/knowledge/documents/${encodeURIComponent(documentId)}/download${query}`;
+}
+
+export type KnowledgeSetSummary = {
+  id: string;
+  bot_id: string;
+  created_at: string | null;
+  label: string | null;
+  previous_set_id: string | null;
+  is_active: boolean;
+  member_count: number;
+  version_ids: string[];
+};
+
+export function listKnowledgeSets(): Promise<KnowledgeSetSummary[]> {
+  return request<KnowledgeSetSummary[]>("/api/v1/knowledge/sets");
+}
+
 export function createFaq(question: string, answer: string): Promise<KnowledgeUpload> {
   return request<KnowledgeUpload>("/api/v1/knowledge/faqs", {
     method: "POST",
