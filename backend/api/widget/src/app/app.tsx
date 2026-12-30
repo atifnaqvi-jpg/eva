@@ -234,7 +234,10 @@ function CitationChips({ citations }: { citations: Citation[] }): preact.VNode {
         if (event.pointerType === "mouse") setHovered(false);
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && open) {
+          // Close the card first; without stopPropagation the document-level Escape
+          // handler (WIDG-11) closes the whole panel while dismissing the card.
+          event.stopPropagation();
           setPinned(false);
           setHovered(false);
         }
