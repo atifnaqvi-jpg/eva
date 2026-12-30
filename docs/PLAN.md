@@ -5177,3 +5177,40 @@ new conversation behind the visitor on a handover.
 - `app.tsx` (optional): a clearer message than the generic one if an expiry survives the retry.
 - Widget tests under `backend/api/widget/test/`. No backend change, no schema change, no new dependency,
   no rebuild of the api image required (the widget asset is served by the api image — rebuild api after).
+
+## 8.65 WP-57 / WIDG-21 — the widget recovers from an expired conversation (2026-12-30)
+
+Implements §8.64. `identity.ts` gains `clearConversation()` (removes `eva_conversation`
+from `sessionStorage`, safe when storage throws). `loader.ts` `streamTurn` now
+recognises a stale conversation id — the SSE frame `conversation_expired` *and*
+`conversation_not_found`, which `send_message` answers as a plain HTTP 404 with
+`{"detail": {"error": {"code": "conversation_not_found"}}}` before the stream opens:
+the ruling named the code but this route is the 404 shape. On either code the loader
+drops the stored id, opens a new conversation (`ensureConversation` → `POST
+/conversations` with the same `visitor_session_id`) and resends the visitor's message
+**once, silently** — the swallowed error frame is not forwarded to the app while the
+retry is pending, and `dispatch` now returns the error code so the caller decides.
+One retry only: a second expiry is forwarded as an error and rendered. `conversation_not_active`
+(handed over / closed) is deliberately not retried and starts no new conversation;
+the stored id is left pointing at the handed-over conversation. `app.tsx` shows
+"This chat session has expired. Please send your message again." when an expiry
+survives the retry; every other error keeps the generic bubble.
+
+Tests: `backend/api/widget/test/recovery.test.mjs` (4 tests against the shipped
+`dist/loader.js` in a DOM stub — expired SSE recovery, 404 `conversation_not_found`
+recovery, one-retry-only, `conversation_not_active` no-retry) and 2 in
+`test/identity.test.mjs` (`clearConversation` drops the id; safe when storage throws).
+Widget suite 56 passed / 11 skipped, 0 failed; `tsc --noEmit` clean; Python
+`test_widget_assets.py`/`test_widget_serving.py`/`test_ci_workflow.py`/
+`test_locked_docs.py` 22 passed. 6/6 source mutations red (disable retry — 3 red;
+retry without clearing the stored id in the 404 branch — 1 red; retry without clearing
+memory or storage — 2 red; drop the once-only flag — hangs in the stub; drop
+`clearConversation` entirely — 3 red; add `conversation_not_active` to the stale set
+— 1 red).
+**No backend source change, no schema change, no migration, no new dependency.**
+CI run 52795208244 on `15569f3`: `test`, `security` and `widget-browser` all success.
+
+Not claimed: no live Chromium walk for this row (the widget-browser matrix exercises
+the existing cases, not an expired-conversation fixture); the served bundle must be
+rebuilt into the api image (`docker compose build api`) for the fix to reach a
+running stack.

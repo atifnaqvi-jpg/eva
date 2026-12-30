@@ -272,7 +272,7 @@ for every message until reload. M0–M10 rows are not retroactively edited.
 
 | ID | Feature | Source | Milestone | Status |
 |---|---|---|---|---|
-| WIDG-21 | Widget recovers from an expired conversation: on `conversation_expired` / `conversation_not_found` it drops the stored id, opens a new conversation and resends the message once (no generic error bubble when the retry succeeds) | §12.3; R37; PLAN §8.64 | M11 | backlog |
+| WIDG-21 | Widget recovers from an expired conversation: on `conversation_expired` / `conversation_not_found` it drops the stored id, opens a new conversation and resends the message once (no generic error bubble when the retry succeeds) | §12.3; R37; PLAN §8.64 | M11 | done (WP-57; code `15569f3`; reasoning PLAN §8.65) — `identity.ts` `clearConversation()` removes `eva_conversation` from sessionStorage; `loader.ts` `streamTurn` retries once on the SSE `conversation_expired` frame and on the 404 `conversation_not_found` answer, swallowing the stale frame while retrying (opens a new conversation with the same `visitor_session_id` and resends the same text); `conversation_not_active` stays an error and starts no new conversation; a second expiry is forwarded and `app.tsx` shows a clearer expiry message. `test/recovery.test.mjs` (4) + `test/identity.test.mjs` (+2); widget suite 56 passed / 11 skipped; CI run 52795208244 on `15569f3` green on all three jobs. **No backend change, no schema change, no new dependency.** |
 
 ---
 
