@@ -741,6 +741,108 @@ def remove_document_from_live(
     return results
 
 
+def version_belongs_to_document(
+    session: Session, tenant_id: UUID, document_id: UUID, version_id: UUID
+) -> dict[str, object] | None:
+    """The version row when it is this document's, else ``None`` (ADMN-20)."""
+    row = session.execute(
+        text(
+            "SELECT id, status FROM document_versions"
+            " WHERE id = :version_id AND document_id = :document_id"
+            "   AND tenant_id = :tenant_id"
+        ),
+        {
+            "version_id": str(version_id),
+            "document_id": str(document_id),
+            "tenant_id": str(tenant_id),
+        },
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+def pin_version_in_live(
+    session: Session,
+    tenant_id: UUID,
+    *,
+    document_id: UUID,
+    version_id: UUID,
+) -> list[dict[str, object]]:
+    """Pin this document's chosen version in each live set that serves it (ADMN-20).
+
+    Ruling 5: a restore pins only and never re-adds a document to live, so the
+    document must already be a member of at least one bot's live set — otherwise
+    this returns an empty list and the route refuses. Every live-set mutation
+    creates a NEW knowledge set and moves the pointer in one UPDATE (§8.60);
+    the explicit pin replaces ``newest_version_per_document`` because the owner
+    named the version, and one document has one member in the resulting set.
+    """
+    doc_versions = set(document_version_ids(session, tenant_id, document_id))
+    results: list[dict[str, object]] = []
+    for bot_id in bots_serving_document(session, tenant_id, document_id):
+        previous = active_set(session, tenant_id, bot_id)
+        live = set_members(session, tenant_id, previous) if previous else []
+        kept = [v for v in live if v not in doc_versions]
+        members = kept + [version_id]
+        set_id = create_set(
+            session,
+            tenant_id,
+            bot_id=bot_id,
+            version_ids=members,
+            label="Version restored",
+            previous_set_id=previous,
+        )
+        point_at(session, tenant_id, bot_id=bot_id, set_id=set_id)
+        results.append(
+            {
+                "bot_id": bot_id,
+                "set_id": set_id,
+                "version_ids": members,
+                "previous_set_id": previous,
+            }
+        )
+    return results
+
+
+def publish_history(session: Session, tenant_id: UUID) -> list[dict[str, object]]:
+    """Publish history: every knowledge set of this tenant, newest first (ADMN-20).
+
+    Includes the set the bot is serving now (``is_active``) and the edge rollback
+    follows, so the History panel can label a set without a second query per row.
+    """
+    sets = session.execute(
+        text(
+            """
+            SELECT s.id, s.bot_id, s.created_at, s.label, s.previous_set_id,
+                   (b.active_knowledge_set_id = s.id) AS is_active,
+                   ARRAY(
+                       SELECT m.document_version_id
+                         FROM knowledge_set_members m
+                        WHERE m.set_id = s.id AND m.tenant_id = s.tenant_id
+                        ORDER BY m.document_version_id
+                   ) AS version_ids
+              FROM knowledge_sets s
+              LEFT JOIN bots b ON b.id = s.bot_id AND b.tenant_id = s.tenant_id
+             WHERE s.tenant_id = :tenant_id
+             ORDER BY s.created_at DESC, s.id DESC
+            """
+        ),
+        {"tenant_id": str(tenant_id)},
+    ).mappings()
+    return [
+        {
+            "id": r["id"],
+            "bot_id": r["bot_id"],
+            "created_at": r["created_at"],
+            "label": r["label"],
+            "previous_set_id": r["previous_set_id"],
+            "is_active": bool(r["is_active"]),
+            "version_ids": list(r["version_ids"] or []),
+            "member_count": len(r["version_ids"] or []),
+        }
+        for r in sets
+    ]
+
+
 def upsert_document(
     session: Session, tenant_id: UUID, *, source_id: UUID, title: str, uri: str
 ) -> UUID:

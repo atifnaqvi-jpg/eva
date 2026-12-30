@@ -385,6 +385,176 @@ def _safe_filename(name: str) -> str:
     return cleaned.strip() or "download"
 
 
+@router.post("/documents/{document_id}/remove")
+def remove_document(
+    document_id: str,
+    user: RequireAdmin,
+    session: ScopedSession,
+    request: Request,
+) -> dict[str, object]:
+    """Remove this document from each bot's live set (ADMN-20, PLAN §8.60).
+
+    A NEW knowledge set per serving bot, live minus this document, and the pointer
+    moves in one UPDATE — existing sets are never edited. The document stays in the
+    library and can be Make-live'd again. An empty live set is allowed (ruling 8).
+    """
+    doc = _uuid(document_id, "document_id")
+    if not knowledge.document_exists(session, user.tenant_id, doc):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "document_not_found", "message": "unknown document"}},
+        )
+    removed = knowledge.remove_document_from_live(session, user.tenant_id, doc)
+    if not removed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": {"code": "document_not_live",
+                              "message": "this document is not in any bot's live set"}},
+        )
+    for row in removed:
+        record(
+            session,
+            tenant_id=user.tenant_id,
+            action=Action.KNOWLEDGE_DOCUMENT_REMOVED,
+            entity_type="knowledge_set",
+            entity_id=row["set_id"],
+            actor_user_id=user.user_id,
+            detail={
+                "bot_id": str(row["bot_id"]),
+                "document_id": str(doc),
+                "set_id": str(row["set_id"]),
+                "version_ids": [str(v) for v in row["version_ids"]],
+                "previous_set_id": (
+                    str(row["previous_set_id"]) if row["previous_set_id"] else None
+                ),
+            },
+            ip=client_ip(request),
+        )
+    session.commit()
+    controls.cache().purge_tenant(user.tenant_id)
+    first = removed[0]
+    return {
+        "active_knowledge_set_id": str(first["set_id"]),
+        "active_knowledge_version_ids": [str(v) for v in first["version_ids"]],
+        "sets": [
+            {
+                "bot_id": str(r["bot_id"]),
+                "set_id": str(r["set_id"]),
+                "version_ids": [str(v) for v in r["version_ids"]],
+                "previous_set_id": (
+                    str(r["previous_set_id"]) if r["previous_set_id"] else None
+                ),
+            }
+            for r in removed
+        ],
+    }
+
+
+@router.post("/documents/{document_id}/versions/{version_id}/activate")
+def activate_version(
+    document_id: str,
+    version_id: str,
+    user: RequireAdmin,
+    session: ScopedSession,
+    request: Request,
+) -> dict[str, object]:
+    """Restore: pin an earlier version of this document in the live set (ADMN-20).
+
+    Ruling 5: restore pins only and never re-adds a document to live. A new set per
+    serving bot is the live members with THIS document's version pinned to the chosen
+    one (explicit pin, not ``newest_version_per_document``); the pointer moves in one
+    UPDATE and existing sets are never edited. The version must be ``ready`` (409) and
+    the document must already be live (409 ``document_not_live``).
+    """
+    doc = _uuid(document_id, "document_id")
+    version = _uuid(version_id, "version_id")
+    if not knowledge.document_exists(session, user.tenant_id, doc):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "document_not_found", "message": "unknown document"}},
+        )
+    row = knowledge.version_belongs_to_document(session, user.tenant_id, doc, version)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"code": "version_not_found",
+                              "message": "unknown version for this document"}},
+        )
+    if row["status"] not in ("ready", "published"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": {"code": "version_not_ready",
+                              "message": f"version is {row['status']}, not ready"}},
+        )
+    restored = knowledge.pin_version_in_live(
+        session, user.tenant_id, document_id=doc, version_id=version
+    )
+    if not restored:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": {"code": "document_not_live",
+                              "message": "restore pins a version; this document is "
+                                         "not in any bot's live set"}},
+        )
+    for item in restored:
+        record(
+            session,
+            tenant_id=user.tenant_id,
+            action=Action.KNOWLEDGE_VERSION_ACTIVATED,
+            entity_type="knowledge_set",
+            entity_id=item["set_id"],
+            actor_user_id=user.user_id,
+            detail={
+                "bot_id": str(item["bot_id"]),
+                "document_id": str(doc),
+                "version_id": str(version),
+                "set_id": str(item["set_id"]),
+                "version_ids": [str(v) for v in item["version_ids"]],
+                "previous_set_id": (
+                    str(item["previous_set_id"]) if item["previous_set_id"] else None
+                ),
+            },
+            ip=client_ip(request),
+        )
+    session.commit()
+    controls.cache().purge_tenant(user.tenant_id)
+    first = restored[0]
+    return {
+        "active_knowledge_set_id": str(first["set_id"]),
+        "active_knowledge_version_ids": [str(v) for v in first["version_ids"]],
+        "sets": [
+            {
+                "bot_id": str(r["bot_id"]),
+                "set_id": str(r["set_id"]),
+                "version_ids": [str(v) for v in r["version_ids"]],
+                "previous_set_id": (
+                    str(r["previous_set_id"]) if r["previous_set_id"] else None
+                ),
+            }
+            for r in restored
+        ],
+    }
+
+
+@router.get("/sets")
+def list_sets(user: RequireAdmin, session: ScopedSession) -> list[dict[str, object]]:
+    """Publish history: every knowledge set of this tenant, newest first (ADMN-20)."""
+    rows = knowledge.publish_history(session, user.tenant_id)
+    return [
+        {
+            "id": str(r["id"]),
+            "bot_id": str(r["bot_id"]),
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+            "label": r["label"],
+            "previous_set_id": str(r["previous_set_id"]) if r["previous_set_id"] else None,
+            "is_active": r["is_active"],
+            "member_count": r["member_count"],
+            "version_ids": [str(v) for v in r["version_ids"]],
+        }
+        for r in rows
+    ]
+
+
 @router.post("/crawls", status_code=status.HTTP_202_ACCEPTED)
 def create_crawl(user: RequireAdmin, session: ScopedSession, body: CrawlRequest) -> dict[str, str]:
     if body.schedule not in knowledge.CRAWL_SCHEDULES:

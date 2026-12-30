@@ -98,4 +98,8 @@ class Action:
     KNOWLEDGE_DOCUMENT_DELETED = "knowledge.document_deleted"
     # The 30-day hard purge of a soft-deleted document (KNOW-11): counts only.
     KNOWLEDGE_DOCUMENT_PURGED = "knowledge.document_purged"
+    # M10 / ADMN-20. Per-document live-set actions: removing a document from live
+    # (the document stays in the library) and pinning a chosen version in live.
+    KNOWLEDGE_DOCUMENT_REMOVED = "knowledge.document_removed"
+    KNOWLEDGE_VERSION_ACTIVATED = "knowledge.version_activated"
     CONVERSATION_STARTED = "conversation.started"
