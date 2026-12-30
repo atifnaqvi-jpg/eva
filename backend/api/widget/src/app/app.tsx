@@ -75,9 +75,16 @@ header h1{font-size:15px;margin:0;font-weight:600;flex:1;min-width:0;overflow:hi
 .msg pre{background:rgba(0,0,0,.06);padding:8px;border-radius:8px;overflow-x:auto;margin:6px 0}
 .msg code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 .msg ul,.msg ol{margin:4px 0;padding-left:20px}
-.cites{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-.chip{display:inline-block;font-size:12px;padding:3px 9px;border-radius:999px;background:#fff;border:1px solid #d1d5db;color:#374151;text-decoration:none;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-a.chip:hover{background:#f3f4f6}
+.cites{position:relative;display:inline-block;margin-top:8px}
+.sources-btn{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:6px 10px;border-radius:999px;background:#fff;border:1px solid #d1d5db;color:#374151;cursor:pointer;min-width:44px;min-height:44px}
+.sources-btn:hover{background:#f3f4f6}
+.sources-count{background:#e5e7eb;border-radius:999px;padding:0 6px;font-size:11px}
+.sources-card{position:absolute;left:0;bottom:calc(100% + 6px);z-index:20;margin:0;padding:4px;list-style:none;min-width:220px;max-width:min(320px,75vw);max-height:40vh;overflow-y:auto;background:#fff;border:1px solid #d1d5db;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.sources-card li{padding:6px 8px}
+.sources-card li + li{border-top:1px solid #f1f3f5}
+.sources-card a{display:block;font-size:13px;color:#111827;text-decoration:underline}
+.sources-name{display:block;font-size:13px;color:#111827}
+.sources-section{display:block;font-size:11px;color:#6b7280;margin-top:2px}
 .rate{display:flex;gap:4px;margin-top:6px}
 .rate button{background:transparent;border:1px solid #d1d5db;border-radius:8px;cursor:pointer;min-width:44px;min-height:44px;font-size:15px;line-height:1}
 .rate button[aria-pressed=true]{background:#e5e7eb;border-color:#9ca3af}
@@ -197,28 +204,61 @@ function renderBlocks(blocks: Block[]): preact.VNode[] {
 }
 
 function CitationChips({ citations }: { citations: Citation[] }): preact.VNode {
+  const [open, setOpen] = useState(false);
+  // One entry per source, first occurrence wins: the same document is often cited
+  // by several chunks and repeating it in the list adds noise, not information.
+  const seen = new Set<string>();
+  const sources: { label: string; section: string | null; href: string | null }[] = [];
+  for (const citation of citations) {
+    const label = citation.document ?? citation.section ?? "Source";
+    const section =
+      citation.section && citation.section !== label ? citation.section : null;
+    const href = citation.uri ? safeHref(citation.uri) : null;
+    const key = [label, section ?? "", href ?? ""].join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sources.push({ label, section, href });
+  }
   return (
-    <div class="cites" aria-label="Sources">
-      {citations.map((citation, index) => {
-        const label = citation.document ?? citation.section ?? "Source";
-        const href = citation.uri ? safeHref(citation.uri) : null;
-        return href ? (
-          <a
-            key={index}
-            class="chip"
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={label}
-          >
-            {label}
-          </a>
-        ) : (
-          <span key={index} class="chip" title={label}>
-            {label}
-          </span>
-        );
-      })}
+    <div
+      class="cites"
+      onPointerEnter={(event) => {
+        if (event.pointerType === "mouse") setOpen(true);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType === "mouse") setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setOpen(false);
+      }}
+    >
+      <button
+        type="button"
+        class="sources-btn"
+        aria-haspopup="true"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        Sources <span class="sources-count">{sources.length}</span>
+      </button>
+      {open ? (
+        <ul class="sources-card" aria-label="Sources">
+          {sources.map((source, index) => (
+            <li key={index}>
+              {source.href ? (
+                <a href={source.href} target="_blank" rel="noopener noreferrer">
+                  {source.label}
+                </a>
+              ) : (
+                <span class="sources-name">{source.label}</span>
+              )}
+              {source.section ? (
+                <span class="sources-section">{source.section}</span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }

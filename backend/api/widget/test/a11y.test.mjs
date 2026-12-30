@@ -149,6 +149,13 @@ test("the AI disclosure is rendered unconditionally (SEC-14)", () => {
   assert.match(APP, /You are chatting with an AI assistant\./);
 });
 
+test("citations collapse into a Sources button with a hover/click card", () => {
+  assert.match(APP, /class="sources-btn"/);
+  assert.match(APP, /aria-expanded=\{open\}/);
+  assert.match(APP, /class="sources-card"/);
+  assert.ok(APP.includes('aria-label="Sources"'));
+});
+
 test("citation chips pass the URI through safeHref (M14)", () => {
   // A citation URI can come from tenant knowledge metadata; it must go through
   // the same scheme allowlist as markdown links, or `javascript:` becomes a link.
@@ -164,5 +171,5 @@ test("citation chips pass the URI through safeHref (M14)", () => {
   );
   // A rejected scheme still renders the label, as plain text (the span branch),
   // rather than dropping the source.
-  assert.match(APP, /class="chip" title=\{label\}/);
+  assert.match(APP, /class="sources-name">\{source\.label\}</);
 });
