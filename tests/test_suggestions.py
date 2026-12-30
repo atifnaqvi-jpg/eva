@@ -259,6 +259,38 @@ def test_an_empty_suggestion_completion_is_retried_once(client, tenant, publishe
     assert len(provider.suggestion_requests) == 2
 
 
+def test_curated_chips_skip_asked_and_current_question() -> None:
+    import asyncio
+
+    from app.conversation import service
+    from app.conversation.llm import ChatMessage
+
+    settings = {
+        "proactive": [
+            "Where is my order?",
+            "How do returns work?",
+            "What are your hours?",
+        ],
+        "dynamic": True,
+    }
+    history = [
+        ChatMessage(role="user", content="Where is my order?"),
+        ChatMessage(role="assistant", content="It is on its way."),
+    ]
+    out = asyncio.run(
+        service._follow_ups(
+            None,
+            settings=settings,
+            model="m",
+            question="How do returns work?",
+            answer="x",
+            declined=True,
+            history=history,
+        )
+    )
+    assert out == ["What are your hours?"]
+
+
 def test_refusal_does_not_generate_follow_ups(client, tenant, migrated_db) -> None:
     """Inventing questions from an answer that was never given is the failure mode."""
     bot_id = _bot_id(migrated_db, tenant["tenant_id"])

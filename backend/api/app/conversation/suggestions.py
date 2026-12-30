@@ -180,15 +180,17 @@ def generate(
     prompt = suggestion_prompt(question=question, answer=answer, history=history)
     # Questions the visitor already asked in this conversation must not come back
     # as a "next question" chip.
-    asked = {
+    asked = {question.strip().rstrip("?").lower()}
+    asked.update(
         message.content.strip().rstrip("?").lower()
         for message in (history or [])
         if message.role == "user"
-    }
+    )
     # The curated fallback must not repeat a question the visitor already asked.
+    # If nothing is left, return nothing rather than the same chips again.
     usable_fallback = [
         item for item in fallback if item.rstrip("?").lower() not in asked
-    ] or fallback
+    ]
     # deepseek-v4.1-flash through Ollama Cloud intermittently returns empty content
     # (a reasoning-only completion, the same bug the answer path has). Three
     # attempts turn that from a missing chip row into a normal one; if every

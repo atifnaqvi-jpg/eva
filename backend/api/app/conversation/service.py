@@ -263,17 +263,13 @@ async def _follow_ups(
     from an answer it did not give will invent them. The owner's curated chips are
     still useful there, because they are questions the knowledge base can answer.
     """
-    proactive = settings["proactive"]
-    if history:
-        # The curated chips must not repeat a question the visitor already asked.
-        asked = {
-            message.content.strip().rstrip("?").lower()
-            for message in history
-            if message.role == "user"
-        }
-        remaining = [q for q in proactive if q.rstrip("?").lower() not in asked]
-        if remaining:
-            proactive = remaining
+    # Curated chips must not repeat a question the visitor already asked (or the
+    # question just asked). Nothing left means no chips, not the same list again.
+    asked = {question.strip().rstrip("?").lower()}
+    for message in history or []:
+        if message.role == "user":
+            asked.add(message.content.strip().rstrip("?").lower())
+    proactive = [q for q in settings["proactive"] if q.rstrip("?").lower() not in asked]
     if declined or not settings["dynamic"]:
         return proactive
     # The provider call is blocking; run it off the event loop so tokens already
@@ -504,8 +500,11 @@ async def _turn_events(
         }
         return
 
+    # More than the prompt window (build_messages itself slices HISTORY_TURNS):
+    # the suggestion filter must remember every question the visitor already asked,
+    # not only the last three exchanges.
     history = load_history(
-        session, tenant_id=tenant_id, conversation_id=conversation_id
+        session, tenant_id=tenant_id, conversation_id=conversation_id, limit=100
     )
     # The visitor message was just persisted, so it is now the last history entry;
     # replaying it as well would duplicate the question in the model's view.
