@@ -264,6 +264,18 @@ and rollback re-pointed the whole set. M0–M9 rows are not retroactively edited
 
 ---
 
+## M11 — Widget: recover from an expired conversation
+
+Added 2026-12-30 from the operator's report on the Live Wire Crew demo (PLAN §8.64). The widget kept a
+`sessionStorage` conversation id past the 30-minute idle close and showed "Sorry, something went wrong"
+for every message until reload. M0–M10 rows are not retroactively edited.
+
+| ID | Feature | Source | Milestone | Status |
+|---|---|---|---|---|
+| WIDG-21 | Widget recovers from an expired conversation: on `conversation_expired` / `conversation_not_found` it drops the stored id, opens a new conversation and resends the message once (no generic error bubble when the retry succeeds) | §12.3; R37; PLAN §8.64 | M11 | backlog |
+
+---
+
 ## Notes on provenance
 
 - `R1–R45` are frozen (blueprint §2.1). No row introduces scope beyond those and the

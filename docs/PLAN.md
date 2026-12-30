@@ -5146,3 +5146,34 @@ The driver waits the window out and retries (a 429 is a harness constraint, not 
 product state); the limit was not relaxed. **Not claimed**: no crawl-sourced document
 in the walk, and no backend test added — the routes are KNOW-11/ADMN-20's and already
 covered.
+
+## 8.64 WIDG-21 — the widget must recover from an expired conversation (2026-12-30)
+
+Operator report on the Live Wire Crew demo: "EVA is saying something went wrong even when questions are being asked which are relevant to its document."
+
+Reproduced 2026-12-30 16:33 UTC. The visitor's tab held a conversation from 14:23 whose 30-minute idle timeout
+(`SESSION_TIMEOUT_SECONDS`; `conversation/service.py` `_idle_expired`) had closed it. The widget resumes the
+conversation id from `sessionStorage` (`identity.conversation()`); `POST
+/api/v1/widget/conversations/{id}/messages` answers HTTP 200 in ~30 ms with the SSE frame
+`event: error {"code": "conversation_expired"}` (service.py ~line 373); `loader.ts` forwards it as a
+`turn error`; `app.tsx` maps every turn error to the generic bubble "Sorry, something went wrong. Please try
+again." Every later message on that tab repeats it until reload.
+
+Not a retrieval or knowledge bug: the same question in a fresh conversation streams the correct answer
+(verified), and the model/embedding path is unchanged.
+
+### Ruling (default, recorded for WIDG-21)
+
+On `conversation_expired` (and `conversation_not_found`, the same stale-id case when the row no longer
+exists), the widget must drop the stored conversation id, open a new conversation and resend the visitor's
+message **once, silently** — no error bubble when the retry succeeds. One retry only; if it fails again,
+show the error as today. `conversation_not_active` (handed over / closed) stays an error — do not start a
+new conversation behind the visitor on a handover.
+
+### Authorised
+
+- `identity.ts`: a way to clear the stored conversation id (e.g. `clearConversation()`) with tests.
+- `loader.ts`: stale-conversation retry in `streamTurn`; the swallowed error frame is not forwarded to the app while retrying.
+- `app.tsx` (optional): a clearer message than the generic one if an expiry survives the retry.
+- Widget tests under `backend/api/widget/test/`. No backend change, no schema change, no new dependency,
+  no rebuild of the api image required (the widget asset is served by the api image — rebuild api after).
