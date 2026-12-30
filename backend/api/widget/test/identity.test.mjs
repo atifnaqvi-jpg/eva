@@ -137,6 +137,29 @@ test("the conversation id is session-scoped and written only when set", async ()
   assert.equal(createIdentity(fakeWindow(), makeId).conversation(), null);
 });
 
+test("clearing the conversation id drops it so the next turn starts fresh (WIDG-21)", async () => {
+  const { createIdentity } = await loadIdentity();
+  const win = fakeWindow();
+  const identity = createIdentity(win, makeId);
+
+  identity.setConversation("conv-1");
+  assert.equal(identity.conversation(), "conv-1");
+
+  identity.clearConversation();
+  assert.equal(identity.conversation(), null, "the stale id must not be resumed");
+  // The visitor's own id is untouched: only the conversation is dropped.
+  assert.ok(identity.id());
+  assert.equal(win.sessionStorage.getItem("eva_conversation"), null);
+});
+
+test("clearing the conversation id is safe when storage throws", async () => {
+  const { createIdentity } = await loadIdentity();
+  const win = fakeWindow({ throws: true });
+  const identity = createIdentity(win, makeId);
+  identity.clearConversation();
+  assert.equal(identity.conversation(), null);
+});
+
 test("storage that throws degrades to an in-memory id, not a crash", async () => {
   // Safari private mode and any browser with storage blocked raise on access.
   const { createIdentity } = await loadIdentity();

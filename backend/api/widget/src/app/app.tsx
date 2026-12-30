@@ -398,7 +398,13 @@ export function App(): preact.VNode {
             setThinking(false);
             return;
           }
-          finishTurn({ text: "Sorry, something went wrong. Please try again." });
+          finishTurn({
+            text:
+              data.code === "conversation_expired" ||
+              data.code === "conversation_not_found"
+                ? "This chat session has expired. Please send your message again."
+                : "Sorry, something went wrong. Please try again.",
+          });
         } else if (data.event === "done") {
           // The stream is over. Without this the composer stays in its thinking
           // state whenever a turn ends without a `final` (post-handover appends).

@@ -303,6 +303,21 @@ function start(): void {
   }
 
   /**
+   * A stale conversation id is a state the tab can recover from on its own
+   * (WIDG-21): the server kept the visitor's old id after its 30-minute idle
+   * close (or after the row was erased), so the first message on the tab gets
+   * `conversation_expired` / `conversation_not_found`. Clearing the id and
+   * opening a new conversation lets the turn succeed instead of showing the
+   * generic error until the visitor reloads. `conversation_not_active` is NOT
+   * this: a handover must not silently start a new conversation behind the
+   * visitor.
+   */
+  const STALE_CONVERSATION_CODES = new Set([
+    "conversation_expired",
+    "conversation_not_found",
+  ]);
+
+  /**
    * Read an SSE stream from a POST response.
    *
    * `EventSource` cannot be used: it only issues GET without headers, and the token
@@ -310,7 +325,7 @@ function start(): void {
    * parsing tolerates a chunk boundary anywhere — the tests feed it one byte at a
    * time.
    */
-  async function streamTurn(text: string): Promise<void> {
+  async function streamTurn(text: string, retried = false): Promise<void> {
     const cid = await ensureConversation();
     if (!cid || !token) {
       sendApp({ type: "turn", event: "error", code: "no_conversation" });
@@ -336,6 +351,24 @@ function start(): void {
       return;
     }
     if (!response.ok || !response.body) {
+      // The row is gone: `send_message` answers a plain 404 with
+      // `conversation_not_found` before the stream even opens. Same stale-id
+      // state as the SSE frame below, so recover the same way.
+      if (!retried && response.status === 404) {
+        let code: string | null = null;
+        try {
+          const body = await response.json();
+          code = body?.detail?.error?.code ?? null;
+        } catch {
+          /* body was not JSON; a bare 404 is not a stale-conversation signal */
+        }
+        if (code !== null && STALE_CONVERSATION_CODES.has(code)) {
+          identity.clearConversation();
+          conversationId = null;
+          await streamTurn(text, true);
+          return;
+        }
+      }
       sendApp({ type: "turn", event: "error", code: `http_${response.status}` });
       return;
     }
@@ -343,6 +376,7 @@ function start(): void {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let staleCode: string | null = null;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -351,25 +385,44 @@ function start(): void {
       while ((split = buffer.indexOf("\n\n")) !== -1) {
         const frameText = buffer.slice(0, split);
         buffer = buffer.slice(split + 2);
-        dispatch(frameText);
+        const errorCode = dispatch(frameText);
+        if (errorCode !== null) {
+          if (!retried && STALE_CONVERSATION_CODES.has(errorCode)) {
+            // Swallow the frame while the retry is pending: the visitor should
+            // not see an error bubble for a conversation the widget replaced.
+            staleCode = errorCode;
+          } else {
+            sendApp({ type: "turn", event: "error", code: errorCode });
+          }
+        }
       }
+    }
+    if (staleCode !== null) {
+      identity.clearConversation();
+      conversationId = null;
+      await streamTurn(text, true);
+      return;
     }
     sendApp({ type: "turn", event: "done" });
   }
 
-  function dispatch(frameText: string): void {
+  /**
+   * Dispatch one SSE frame. Returns the error code when the frame was a `turn
+   * error` (so the caller can decide whether to retry or forward it), else null.
+   */
+  function dispatch(frameText: string): string | null {
     let event = "message";
     const dataLines: string[] = [];
     for (const line of frameText.split("\n")) {
       if (line.startsWith("event:")) event = line.slice(6).trim();
       else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
     }
-    if (!dataLines.length) return;
+    if (!dataLines.length) return null;
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(dataLines.join("\n"));
     } catch {
-      return;
+      return null;
     }
     if (event === "token") {
       sendApp({ type: "turn", event: "token", text: String(payload.text ?? "") });
@@ -385,12 +438,9 @@ function start(): void {
         handover: (payload.handover as Handover | null | undefined) ?? null,
       });
     } else if (event === "error") {
-      sendApp({
-        type: "turn",
-        event: "error",
-        code: String(payload.code ?? "turn_failed"),
-      });
+      return String(payload.code ?? "turn_failed");
     }
+    return null;
   }
 
   /**

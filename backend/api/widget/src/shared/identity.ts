@@ -57,6 +57,12 @@ export interface VisitorIdentity {
    */
   conversation(): string | null;
   setConversation(id: string): void;
+  /**
+   * Drop the stored conversation id. Used when the server reports the id is stale
+   * (`conversation_expired` / `conversation_not_found`): the next
+   * `ensureConversation` then opens a new one instead of resuming a dead id.
+   */
+  clearConversation(): void;
   /** Whether a durable (opted-in) id exists. */
   remembered(): boolean;
   /**
@@ -102,6 +108,10 @@ export function createIdentity(
 
     setConversation(id: string): void {
       safeSet(win.sessionStorage, CONVERSATION_KEY, id);
+    },
+
+    clearConversation(): void {
+      safeRemove(win.sessionStorage, CONVERSATION_KEY);
     },
 
     remembered(): boolean {
