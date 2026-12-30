@@ -5082,3 +5082,31 @@ false when the admin download route landed and were replaced with the attachment
 
 Not claimed: ADMN-20 (remove-from-live route, activate/restore version, `GET /sets`)
 and ADMN-21 (dashboard) are separate work packages.
+
+## 8.62 WP-55 / ADMN-20 — per-document live-set actions (2026-12-30)
+
+ADMN-20 implements §8.60's remaining backend routes under `/api/v1/knowledge`
+(`RequireAdmin`):
+
+- `POST /documents/{id}/remove` — new knowledge set per serving bot = live minus
+  this document's versions; the pointer moves in one UPDATE, existing sets are never
+  edited; the document stays in the library and can be Make-live'd again. 409
+  `document_not_live` when the document is in no bot's live set; empty live set is
+  allowed (ruling 8).
+- `POST /documents/{id}/versions/{version_id}/activate` — restore pins the chosen
+  version in each live set serving this document (ruling 5: pins only, never
+  re-adds a document to live); 409 `version_not_ready` unless `ready`, 409
+  `document_not_live` when not served, 404 for an unknown document or a version not
+  belonging to that document. A new set is created, never an edit.
+- `GET /sets` — publish history, newest first: id, bot_id, created_at, label,
+  previous_set_id, is_active, member_count, version_ids.
+
+New audit actions `knowledge.document_removed` and `knowledge.version_activated`,
+ids and set ids only; every write commits its receipt and calls
+`controls.cache().purge_tenant`. No schema change, no migration, no new dependency.
+
+Tests: `tests/test_live_set_actions.py` (15 tests). Full backend suite 1473 passed /
+3 skipped. CI run 52776876638 on `9f80c77`: `test`, `security` and `widget-browser`
+all success.
+
+Not claimed: ADMN-21 (dashboard Documents screen) is a separate work package.
