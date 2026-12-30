@@ -204,7 +204,12 @@ function renderBlocks(blocks: Block[]): preact.VNode[] {
 }
 
 function CitationChips({ citations }: { citations: Citation[] }): preact.VNode {
-  const [open, setOpen] = useState(false);
+  // Hover opens the card; a click pins it open (keyboard Enter/Space and touch
+  // taps reach only the click). open = pinned || hovered, so a mouse click on a
+  // hover-opened button keeps it open rather than closing it.
+  const [pinned, setPinned] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const open = pinned || hovered;
   // One entry per source, first occurrence wins: the same document is often cited
   // by several chunks and repeating it in the list adds noise, not information.
   const seen = new Set<string>();
@@ -223,13 +228,16 @@ function CitationChips({ citations }: { citations: Citation[] }): preact.VNode {
     <div
       class="cites"
       onPointerEnter={(event) => {
-        if (event.pointerType === "mouse") setOpen(true);
+        if (event.pointerType === "mouse") setHovered(true);
       }}
       onPointerLeave={(event) => {
-        if (event.pointerType === "mouse") setOpen(false);
+        if (event.pointerType === "mouse") setHovered(false);
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") setOpen(false);
+        if (event.key === "Escape") {
+          setPinned(false);
+          setHovered(false);
+        }
       }}
     >
       <button
@@ -237,7 +245,7 @@ function CitationChips({ citations }: { citations: Citation[] }): preact.VNode {
         class="sources-btn"
         aria-haspopup="true"
         aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => setPinned((current) => !current)}
       >
         Sources <span class="sources-count">{sources.length}</span>
       </button>
