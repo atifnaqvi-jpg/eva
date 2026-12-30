@@ -4969,3 +4969,91 @@ is baselined and in date)`, 4 findings / 4 baselined / 0 open. Backend **1338 pa
 3 skipped**; widget 49 passed (11 skipped); dashboard 15 passed; `next build` clean with
 postcss 8.5.35. **CI on `7e0a74d` (run 51833812716): `test`, `security` and
 `widget-browser` all success.**
+
+## 8.60 M10 — Document lifecycle: per-document versions, remove, restore and download (2026-12-30, spec only)
+
+Operator review of the dashboard Documents screen (2026-12-29), confirmed in code:
+
+- **No remove and no download.** The knowledge router exposes only list / uploads /
+  faqs / crawls / publish / rollback / preview; set membership is insert-only
+  (`docs/RESPONSE-CACHE-BRIEF.md`: "There is no document-delete route"). The original
+  bytes are stored (`document_versions.payload`, `filename`) but no route serves them.
+- **Removal is whole-set rollback only.** `POST /api/v1/knowledge/rollback` re-points the
+  bot at the previous set. On the Live Wire Crew bot (8 FAQ sets of 1..8 members) an
+  early document is in every set and can never be removed; the button sub-label
+  "Nothing is un-published" is misleading — later documents do leave the live set.
+- **Upload never versions a document.** Every upload calls `create_document`;
+  `upsert_document` (the only path that would version) is dead code. A re-upload is a
+  second document. The screen hint "publishing a newer version of a document you
+  already serve replaces just that document" is true for crawls only.
+- **Download:** payload exists, route absent.
+
+Industry pattern (checked 2026-12-30): Intercom Fin enables/disables content per item
+(single + bulk, scheduled); Chatbase edits/deletes sources per item and states that
+Data Sources are outside draft/publish versions; Zendesk archives an article and
+restores per-article revisions; Tidio has per-Q&A Lyro/Copilot toggles and per-source
+delete. Whole-snapshot rollback is nowhere the only removal control.
+
+### Rulings (operator, 2026-12-30, grilling Q1–Q9)
+
+1. **No demo date yet.** Controls first; the Live Wire Crew document pack is uploaded
+   through the new UI after M10 lands.
+2. **Upload v2 of a live document stays `ready`.** The live set changes only on an
+   explicit Make live.
+3. **New versions come only from the explicit "Upload new version" row action.** A
+   plain upload of a same-named file is a new document (the UI warns).
+4. **Delete is a soft delete with a 30-day window**, admin-only, allowed on live
+   documents (removed from live first); a worker job hard-purges payload, chunks and
+   embeddings at day 30.
+5. **Restore version pins only** — it never re-adds a document to live.
+6. **Whole-set "Restore previous set" moves to a History panel**; its API is unchanged.
+7. **FAQ entries version by exact question text**: re-adding a question that exactly
+   matches an existing document in the `faq` source creates a new version on that
+   document (most recent match); a changed question is a new document.
+8. **An empty live set is allowed**, behind a confirm ("the bot will answer only with
+   its greeting").
+9. **Every version is kept forever**; no pruning in M10.
+
+### Authorised by this ruling (G3)
+
+The `documents.deleted_at` Alembic migration, the routes below, and the new audit action
+names. No other schema or API change; no new dependency; ARCHITECTURE/STACK untouched.
+
+### Routes (all `/api/v1/knowledge`, RequireAdmin)
+
+| Route | Behaviour |
+|---|---|
+| `POST /documents/{id}/versions?filename=` | add `version_no n+1` on the SAME document; same parse→chunk→embed pipeline; lands `processing` → `ready`; live set untouched |
+| `GET /documents/{id}/versions` | version history: `version_no, status, chunk_count, created_at, filename, is_live` |
+| `POST /documents/{id}/versions/{version_id}/activate` | restore: new set = live members with THIS document's version pinned to the chosen one (explicit pin, not `newest_version_per_document`); 409 unless `ready` |
+| `POST /documents/{id}/remove` | new set = live minus this document; document stays in the library |
+| `DELETE /documents/{id}` | soft delete (`deleted_at`), removes from live first if present; 30-day purge job |
+| `GET /documents/{id}/download?version_id=` | original payload bytes, `Content-Disposition: attachment`; 404 when no bytes |
+| `GET /sets` | publish history: id, created_at, label, member count, version list |
+
+Unchanged: `POST /publish` (Make live), `POST /rollback` (now labelled "Restore
+previous set" in a History panel).
+
+### Work packages
+
+- **KNOW-11 (backend):** upload new version on an existing document, version history,
+  download, soft delete (+ migration + purge job), FAQ versioning by exact question
+  text.
+- **ADMN-20 (backend):** remove from live, restore/activate a version, sets history;
+  new audit actions; cache purge on every write.
+- **ADMN-21 (dashboard):** row menu (Download · Version history → Restore · Remove from
+  live / Make live · Upload new version · Delete), History panel for whole-set restore,
+  confirm copy, Chromium walk (`scripts/admn21_walk.py`, pattern of `admn17_walk.py`).
+
+Order: KNOW-11 → ADMN-20 → ADMN-21. Each WP is one loop conversation.
+
+### Invariants
+
+- Every live-set mutation creates a NEW knowledge set, moves the pointer in one
+  UPDATE, records audit detail (set id, versions, previous set) and calls
+  `controls.cache().purge_tenant`. Existing sets are never edited.
+- One version per document per set. Explicit restore must pin the chosen version.
+- Tenant scoping and RLS unchanged; a version must be `ready` (409 otherwise).
+- Removed documents remain in the library and can be Make-live'd again.
+- Empty live set allowed with confirm.
+- Tests never touch the Live Wire Crew tenant (`1079602d-…`); use a throwaway tenant.

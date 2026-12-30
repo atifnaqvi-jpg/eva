@@ -250,6 +250,20 @@ retroactively edited.
 
 ---
 
+## M10 — Document lifecycle: per-document versions, remove, restore and download
+
+Added 2026-12-30 from the operator's Documents-screen review (grilling Q1–Q9; rulings
+in PLAN §8.60). Until this change the screen had no remove, download or version history,
+and rollback re-pointed the whole set. M0–M9 rows are not retroactively edited.
+
+| ID | Feature | Source | Milestone | Status |
+|---|---|---|---|---|
+| KNOW-11 | Document versioning on the same document (upload new version), version history, download, soft delete with 30-day purge, FAQ versioning by exact question | §10.1, §16.1, §20.4; R18; PLAN §8.60 | M10 | backlog |
+| ADMN-20 | Per-document live-set actions: remove from live, restore/pin an earlier version, publish-set history API | §18.2; R18; PLAN §8.60 | M10 | backlog |
+| ADMN-21 | Documents screen: row menu (download, version history + restore, remove from live / make live, upload new version, delete), History panel for whole-set restore | §18.2; R18; PLAN §8.60 | M10 | backlog |
+
+---
+
 ## Notes on provenance
 
 - `R1–R45` are frozen (blueprint §2.1). No row introduces scope beyond those and the
