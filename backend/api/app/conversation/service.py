@@ -264,6 +264,16 @@ async def _follow_ups(
     still useful there, because they are questions the knowledge base can answer.
     """
     proactive = settings["proactive"]
+    if history:
+        # The curated chips must not repeat a question the visitor already asked.
+        asked = {
+            message.content.strip().rstrip("?").lower()
+            for message in history
+            if message.role == "user"
+        }
+        remaining = [q for q in proactive if q.rstrip("?").lower() not in asked]
+        if remaining:
+            proactive = remaining
     if declined or not settings["dynamic"]:
         return proactive
     # The provider call is blocking; run it off the event loop so tokens already
@@ -613,6 +623,7 @@ async def _turn_events(
             question=question,
             answer=answer,
             declined=True,
+            history=history,
         )
         assistant_id = _insert_message(
             session,
