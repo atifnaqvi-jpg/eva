@@ -5057,3 +5057,28 @@ Order: KNOW-11 → ADMN-20 → ADMN-21. Each WP is one loop conversation.
 - Removed documents remain in the library and can be Make-live'd again.
 - Empty live set allowed with confirm.
 - Tests never touch the Live Wire Crew tenant (`1079602d-…`); use a throwaway tenant.
+
+## 8.61 WP-54 / KNOW-11 — document lifecycle backend (2026-12-30)
+
+KNOW-11 implements §8.60's backend half: `0012_document_soft_delete` adds nullable
+`documents.deleted_at` (the only authorised schema change); new routes under
+`/api/v1/knowledge` (`POST/GET /documents/{id}/versions`,
+`GET /documents/{id}/download`, `DELETE /documents/{id}`); new audit actions
+`knowledge.document_deleted` and `knowledge.document_purged`; FAQ re-add versions the
+existing document on exact question-text match (chunk `metadata->>'section'`, not the
+200-char truncated title); the worker gains a daily `purge_deleted_documents` cron that
+hard-deletes chunks and nulls `document_versions.payload` 30 days after `deleted_at`
+(rows kept, ruling 9; idempotent — a document with nothing left to purge writes no
+receipt). `DELETE` removes the document from live first via a new knowledge set per
+serving bot and moves the pointer in one UPDATE (existing sets never edited), commits
+an audit receipt with counts and set ids only, and calls `controls.cache().purge_tenant`
+when a set changed.
+
+Tests: `tests/test_document_lifecycle.py` (16 tests). Revised
+`tests/test_single_tenant_readiness.py` to the new head `0012_document_soft_delete`.
+Compliance documents re-rendered: the "uploaded bytes never served back" claims became
+false when the admin download route landed and were replaced with the attachment +
+`nosniff` description and the 30-day purge window.
+
+Not claimed: ADMN-20 (remove-from-live route, activate/restore version, `GET /sets`)
+and ADMN-21 (dashboard) are separate work packages.
