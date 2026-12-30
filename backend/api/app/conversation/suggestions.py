@@ -154,14 +154,20 @@ def generate(
     """
     if not answer.strip():
         return fallback
-    try:
-        completion = provider.complete(
-            suggestion_prompt(question=question, answer=answer), model=model, max_tokens=200
-        )
-    except Exception:  # noqa: BLE001 - a missing chip row is not an error
-        logger.warning("suggestion generation failed", exc_info=True)
-        return fallback
-    if completion.failed or not completion.text:
-        return fallback
-    generated = sanitise(parse(completion.text), question=question)
-    return generated or fallback
+    prompt = suggestion_prompt(question=question, answer=answer)
+    # deepseek-v4.1-flash through Ollama Cloud intermittently returns empty content
+    # (a reasoning-only completion, the same bug the answer path has). One retry
+    # turns that from a missing chip row into a normal one; a second empty falls back.
+    for attempt in range(2):
+        try:
+            completion = provider.complete(prompt, model=model, max_tokens=200)
+        except Exception:  # noqa: BLE001 - a missing chip row is not an error
+            logger.warning("suggestion generation failed", exc_info=True)
+            return fallback
+        if completion.failed or not completion.text:
+            if attempt == 0:
+                continue
+            return fallback
+        generated = sanitise(parse(completion.text), question=question)
+        return generated or fallback
+    return fallback

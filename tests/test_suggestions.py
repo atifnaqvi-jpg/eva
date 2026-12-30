@@ -181,6 +181,42 @@ def test_suggestion_failure_falls_back_to_curated_chips(
     ]
 
 
+class _RetrySuggestionProvider(SuggestionProvider):
+    """Suggestion completions from a scripted list of raw texts."""
+
+    def __init__(self, reply: str, texts: list[str]) -> None:
+        super().__init__(reply=reply, chips=None)
+        self._texts = list(texts)
+
+    def complete(self, messages, *, model, max_tokens=1024) -> Completion:
+        self.suggestion_requests.append(list(messages))
+        text = self._texts.pop(0) if self._texts else ""
+        return Completion(text=text, model=model)
+
+
+def test_an_empty_suggestion_completion_is_retried_once(client, tenant, published_bot) -> None:
+    """An empty completion (reasoning-only) gets one retry before the fallback."""
+    import json
+
+    conversation_id = _start(client, published_bot["bot_id"])
+    provider = _RetrySuggestionProvider(
+        reply="Standard shipping takes 3-5 business days.",
+        texts=["", json.dumps(["Can I track my order?", "Do you ship internationally?"])],
+    )
+    events = _run_turn(
+        client,
+        tenant_id=tenant["tenant_id"],
+        conversation_id=conversation_id,
+        question="How long does standard shipping take?",
+        provider=provider,
+    )
+    assert events[-1][1]["suggestions"] == [
+        "Can I track my order?",
+        "Do you ship internationally?",
+    ]
+    assert len(provider.suggestion_requests) == 2
+
+
 def test_refusal_does_not_generate_follow_ups(client, tenant, migrated_db) -> None:
     """Inventing questions from an answer that was never given is the failure mode."""
     bot_id = _bot_id(migrated_db, tenant["tenant_id"])
