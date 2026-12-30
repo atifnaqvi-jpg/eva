@@ -185,23 +185,32 @@ def generate(
         for message in (history or [])
         if message.role == "user"
     }
+    # The curated fallback must not repeat a question the visitor already asked.
+    usable_fallback = [
+        item for item in fallback if item.rstrip("?").lower() not in asked
+    ] or fallback
     # deepseek-v4.1-flash through Ollama Cloud intermittently returns empty content
-    # (a reasoning-only completion, the same bug the answer path has). One retry
-    # turns that from a missing chip row into a normal one; a second empty falls back.
-    for attempt in range(2):
+    # (a reasoning-only completion, the same bug the answer path has). Three
+    # attempts turn that from a missing chip row into a normal one; if every
+    # attempt is empty or unusable the curated fallback applies.
+    attempts = 3
+    for attempt in range(attempts):
         try:
             completion = provider.complete(prompt, model=model, max_tokens=200)
         except Exception:  # noqa: BLE001 - a missing chip row is not an error
             logger.warning("suggestion generation failed", exc_info=True)
-            return fallback
+            return usable_fallback
         if completion.failed or not completion.text:
-            if attempt == 0:
+            if attempt < attempts - 1:
                 continue
-            return fallback
+            return usable_fallback
         generated = sanitise(parse(completion.text), question=question)
         if asked:
             generated = [q for q in generated if q.rstrip("?").lower() not in asked]
             if len(generated) < MIN_SUGGESTIONS:
                 generated = []
-        return generated or fallback
-    return fallback
+        if generated:
+            return generated
+        if attempt < attempts - 1:
+            continue
+    return usable_fallback
