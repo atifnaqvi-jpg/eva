@@ -5110,3 +5110,39 @@ Tests: `tests/test_live_set_actions.py` (15 tests). Full backend suite 1473 pass
 all success.
 
 Not claimed: ADMN-21 (dashboard Documents screen) is a separate work package.
+
+## 8.63 WP-56 / ADMN-21 — the Documents screen's per-document controls (2026-12-30)
+
+ADMN-21 implements §8.60's dashboard half. `dashboard/app/knowledge/page.tsx` now
+carries a per-row **Actions** menu (Download · Version history → Download / Restore ·
+Remove from live, or Make live when the row is not live · Upload new version · Delete),
+a version-history panel that pins a chosen version via `POST .../activate`, confirm
+dialogs for Remove and Delete (the last-live confirm states the greeting per ruling 8;
+the delete confirm names the 30-day purge), and a **History** panel on the Documents
+card listing `GET /api/v1/knowledge/sets` with the whole-set restore (`POST /rollback`,
+ruling 6) moved out of the card's old restore row. `dashboard/lib/api.ts` gained
+`listVersions`, `uploadVersion`, `activateVersion`, `removeFromLive`, `deleteDocument`,
+`downloadUrl`, `listKnowledgeSets`.
+
+The old "Nothing is un-published" hint was removed with the move: measured false before
+M10 (a rollback does drop later documents from the live set), and the new hint says so.
+
+Evidence: `scripts/admn21_walk.py` drives `scripts/admn21_driver.mjs` in real Chromium
+through Caddy on a rebuilt image — **12/12 clauses** (menu in both live and not-live
+states, download href, version 2 on the same document with the live set unchanged,
+restore pins the version, remove-from-live keeps the document in the library, Make
+live again, empty-set confirm copy, delete off the screen, History panel before and
+after publish). `tests/test_admn21_walk.py` (8 tests; all 12 clause mutations red);
+`dashboard/test/api.test.mjs` +2. ADMN-17's walk was updated for the moved control and
+label and re-run live 7/7; `tests/test_knowledge_rollback_control.py` follows the same
+copy change. Backend **1481 passed / 3 skipped** (1473/3 baseline); dashboard
+`tsc --noEmit` clean, `npm test` 17 passed. **No backend source change, no schema
+change, no migration, no new dependency.** CI run 52787046238 on `4b2d955`: `test`,
+`security` and `widget-browser` all success.
+
+The walk is chatty against one IP; the screen's own 4-second poll while a version is
+processing plus the walk's reads crossed SEC-02's 60/min IP limit and produced 429s.
+The driver waits the window out and retries (a 429 is a harness constraint, not a
+product state); the limit was not relaxed. **Not claimed**: no crawl-sourced document
+in the walk, and no backend test added — the routes are KNOW-11/ADMN-20's and already
+covered.
